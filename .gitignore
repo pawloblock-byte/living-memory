@@ -14,3 +14,5 @@ coverage
 .turbo
 apps/web/.vite
 apps/api/data
+
+.live.env
