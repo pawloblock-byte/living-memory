@@ -19,10 +19,12 @@ export function AuthDialog({
   open,
   initial,
   onClose,
+  onOpenGuide,
 }: {
   open: boolean;
   initial: AuthMethod;
   onClose: () => void;
+  onOpenGuide?: () => void;
 }) {
   const { t } = useI18n();
   const { beginWallet, beginGoogle, beginLocal, enterDemo } = useApp();
@@ -43,10 +45,14 @@ export function AuthDialog({
   const [accountExists, setAccountExists] = useState<boolean | null>(null);
   const googleSlot = useRef<HTMLDivElement>(null);
   const [googleReady, setGoogleReady] = useState(false);
+  const methods = useMemo(
+    () => METHODS.filter((m) => m.id !== 'google' || !!APP.googleClientId),
+    [],
+  );
 
   useEffect(() => {
     if (!open) return;
-    setMethod(initial);
+    setMethod(initial === 'google' && !APP.googleClientId ? 'local' : initial);
     setError('');
     setBusy(null);
     setWalletPresent(hasWallet());
@@ -181,16 +187,21 @@ export function AuthDialog({
       title={t('auth.title')}
       subtitle={t('auth.sub')}
       footer={
-        <div className="row wrap" style={{ width: '100%', justifyContent: 'center' }}>
+        <div className="row wrap" style={{ width: '100%', justifyContent: 'center', gap: 8 }}>
           <span className="faint tiny">{t('auth.orDemo')}</span>
           <button className="btn btn-ghost btn-sm" disabled={!!busy} onClick={() => void demo()}>
             {busy === 'demo' ? <span className="spinner" /> : <Sparkles size={14} />} {t('auth.demo')}
           </button>
+          {onOpenGuide && (
+            <button className="btn btn-ghost btn-sm" type="button" onClick={onOpenGuide}>
+              Setup help
+            </button>
+          )}
         </div>
       }
     >
       <div className="segmented auth-tabs">
-        {METHODS.map(({ id, icon: Icon, key }) => (
+        {methods.map(({ id, icon: Icon, key }) => (
           <button
             key={id}
             type="button"
@@ -276,13 +287,26 @@ export function AuthDialog({
               </div>
             </>
           ) : (
-            <div className="note warn">
-              <AlertTriangle size={15} />
-              <span>
-                <strong>{t('auth.googleMissing')}</strong>
-                <br />
-                {t('auth.googleSetup')}
-              </span>
+            <div className="stack" style={{ gap: 10 }}>
+              <div className="note warn">
+                <AlertTriangle size={15} />
+                <span>
+                  <strong>{t('auth.googleMissing')}</strong>
+                  <br />
+                  {t('auth.googleSetup')}
+                </span>
+              </div>
+              <button
+                className="btn btn-primary btn-block"
+                type="button"
+                onClick={() => {
+                  setCreate(true);
+                  setMethod('local');
+                  setError('');
+                }}
+              >
+                <Mail size={15} /> Create a local account instead
+              </button>
             </div>
           )}
         </div>

@@ -116,7 +116,7 @@ export function GuideView({ publicMode = false }: { publicMode?: boolean }) {
             <h3 className="guide-subhead"><KeyRound size={15} /> Device-local account</h3>
             <Steps>
               <li>Open the sign-in dialog and choose <strong>This device</strong>.</li>
-              <li>Enter an email label and a passphrase of at least 12 characters.</li>
+              <li>Enter an email label and a passphrase of at least 8 characters.</li>
               <li>Use the same label and passphrase next time to unlock the same local profile.</li>
             </Steps>
             <div className="note warn">

@@ -71,8 +71,8 @@ npm run build:pages    # same, with base path /living-memory/
 Open the app and choose an identity:
 
 - **Solana wallet** — Phantom/Solflare on desktop. On mobile, the dialog opens the site inside Phantom or Solflare's in-app browser, where the wallet provider is available.
-- **Google** — only when `VITE_GOOGLE_CLIENT_ID` is set; otherwise the dialog says so and offers the other paths.
-- **Email on this device** — a local account with a passphrase hashed by PBKDF2-SHA-256 (210k iterations). It works without a wallet, Google or a server, and the browser can save it like any other login.
+- **Google** — the Google button appears only when `VITE_GOOGLE_CLIENT_ID` is configured; otherwise it is hidden and the local-account path is offered first.
+- **Email on this device** — the default free-account path. A local account with a passphrase hashed by PBKDF2-SHA-256 (210k iterations). It works without a wallet, Google or a server, and the browser can save it like any other login.
 - **Demo** — seeds a sample project, session and memories so you can see recall, reflection and resume immediately.
 
 The current session is restored on reload. Disconnecting clears auto-login but keeps the profile and encrypted memory on the device so you can sign back in.

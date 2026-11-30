@@ -195,7 +195,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
             modelProvider: profile.settings.provider,
           });
           setConfig({ ...profile, agentId: agent.id });
-          setView('overview');
+          setView(profile.identity.kind === 'demo' ? 'activity' : 'overview');
         }
       } catch (err) {
         console.error(err);
@@ -267,7 +267,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         const merged: Profile = { ...existing, agentId: agent.id };
         await persistProfile(merged);
         setPending(null);
-        setView('overview');
+        setView(identity.kind === 'demo' ? 'activity' : 'overview');
         refresh();
         return;
       }
@@ -291,7 +291,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       }
       await persistProfile(profile);
       setPending(null);
-      setView('overview');
+      setView(identity.kind === 'demo' ? 'activity' : 'overview');
       refresh();
     },
     [engine, persistProfile, refresh],

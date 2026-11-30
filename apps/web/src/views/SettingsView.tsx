@@ -159,7 +159,7 @@ export function SettingsView() {
           <div className="card">
             <div className="card-head"><h3>{t('settings.about')}</h3><Cpu size={16} className="muted" /></div>
             <div className="kv">
-              <div className="kv-row"><span className="k">Version</span><span className="v mono">{APP.version}</span></div>
+              <div className="kv-row"><span className="k">Version</span><span className="v mono">{APP.version} · {APP.build.slice(0, 7)}</span></div>
               <div className="kv-row"><span className="k">License</span><span className="v">{APP.license}</span></div>
               <div className="kv-row"><span className="k">Identity</span><span className="v mono">{short(config.identity.walletAddress || config.identity.googleSub || 'demo')}</span></div>
               <div className="kv-row"><span className="k">Agent</span><span className="v mono">{short(config.agentId, 6)}</span></div>

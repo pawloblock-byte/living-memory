@@ -2,6 +2,7 @@ export const APP = {
   name: 'Living Memory',
   tagline: 'The mind layer for autonomous agents',
   version: '0.1.0',
+  build: (import.meta.env.VITE_BUILD_ID as string) || 'dev',
   repo: 'https://github.com/pawloblock-byte/living-memory',
   license: 'MIT',
   plan: {
