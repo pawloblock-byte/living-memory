@@ -38,16 +38,22 @@ function securityCsp(mode: string): Plugin {
       'https://oauth2.googleapis.com',
     ].filter(Boolean)),
   ).join(' ');
+  // Wallet extensions inject their web-accessible provider scripts (and some
+  // use an extension-origin iframe) into the page. Allowing extension schemes
+  // keeps wallet login working without opening the door to inline or remote
+  // JavaScript: an attacker cannot host code on an installed extension's
+  // origin, and a malicious extension already has host access.
+  const walletSchemes = 'chrome-extension: moz-extension: safari-web-extension:';
   const csp = [
     "default-src 'self'",
     "base-uri 'self'",
     "object-src 'none'",
-    "script-src 'self' https://accounts.google.com https://apis.google.com",
+    `script-src 'self' https://accounts.google.com https://apis.google.com ${walletSchemes}`,
     "style-src 'self' 'unsafe-inline' https://accounts.google.com",
     "img-src 'self' data: blob: https://www.gstatic.com",
     "font-src 'self' data: https://fonts.gstatic.com",
-    `connect-src ${connect}`,
-    'frame-src https://accounts.google.com',
+    `connect-src ${connect} ${walletSchemes}`,
+    `frame-src https://accounts.google.com ${walletSchemes}`,
     "worker-src 'self' blob:",
     "manifest-src 'self'",
     "form-action 'self'",

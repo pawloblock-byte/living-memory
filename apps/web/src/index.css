@@ -423,6 +423,9 @@ select.input { appearance: none; background-image: linear-gradient(45deg, transp
 .modal-sub { font-size: 12.5px; color: var(--muted); margin-top: 3px; }
 .modal-body { padding: 20px 22px; overflow-y: auto; display: flex; flex-direction: column; gap: 16px; }
 .modal-foot { padding: 14px 22px; border-top: 1px solid var(--stroke); display: flex; gap: 10px; justify-content: flex-end; background: rgba(5, 9, 14, 0.4); }
+.auth-tabs { display: flex; width: 100%; }
+.auth-tabs button { flex: 1; justify-content: center; display: inline-flex; align-items: center; gap: 6px; }
+.google-slot { display: flex; align-items: center; justify-content: center; min-height: 44px; }
 
 .toast-wrap { position: fixed; bottom: 22px; left: 50%; transform: translateX(-50%); z-index: 200; display: flex; flex-direction: column; gap: 8px; align-items: center; pointer-events: none; }
 .toast { display: flex; align-items: center; gap: 9px; padding: 11px 16px; border-radius: 12px; font-size: 13px; border: 1px solid var(--stroke-strong); background: rgba(14, 22, 32, 0.96); box-shadow: var(--shadow); max-width: min(90vw, 460px); }

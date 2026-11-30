@@ -65,7 +65,16 @@ npm run build          # apps/web/dist
 npm run build:pages    # same, with base path /living-memory/
 ```
 
-Open the app → *Continue with wallet* (Phantom/Solflare) or *Try the demo*. The demo seeds a sample project, session and memories so you can see recall, reflection and resume immediately.
+Open the app and choose an identity:
+
+- **Solana wallet** — Phantom/Solflare on desktop. On mobile, the dialog opens the site inside Phantom or Solflare's in-app browser, where the wallet provider is available.
+- **Google** — only when `VITE_GOOGLE_CLIENT_ID` is set; otherwise the dialog says so and offers the other paths.
+- **Email on this device** — a local account with a passphrase hashed by PBKDF2-SHA-256 (210k iterations). It works without a wallet, Google or a server, and the browser can save it like any other login.
+- **Demo** — seeds a sample project, session and memories so you can see recall, reflection and resume immediately.
+
+The current session is restored on reload. Disconnecting clears auto-login but keeps the profile and encrypted memory on the device so you can sign back in.
+
+For Google sign-in, create an OAuth **Web application** client in Google Cloud, authorize the deployed origin (for example `https://pawloblock-byte.github.io`), and set `VITE_GOOGLE_CLIENT_ID` at build time. The live GitHub Pages demo intentionally works without it via local accounts and the demo.
 
 ## Quick start (API)
 
@@ -149,10 +158,11 @@ Security is layered, and the limits are stated instead of hidden.
 
 **Client (web)**
 - The entire memory snapshot is encrypted at rest with AES-256-GCM using a non-extractable `CryptoKey`. Raw IndexedDB no longer contains readable memories; legacy plaintext snapshots migrate automatically.
-- A strict Content-Security-Policy is injected into the production HTML: no `unsafe-eval`, no inline scripts, no third-party JavaScript. Only Google Identity Services is allowed, for sign-in.
+- A strict Content-Security-Policy is injected into the production HTML: no `unsafe-eval`, no inline scripts, no remote JavaScript. Only Google Identity Services is allowed, for sign-in, plus extension schemes (`chrome-extension:`, `moz-extension:`, `safari-web-extension:`) so wallet providers can inject without requiring `unsafe-inline`.
 - The Google Fonts stylesheet and all other third-party assets were removed; the UI uses the system font stack and works offline. Google Sign-In may load its own button font from Google.
 - No `dangerouslySetInnerHTML`, `innerHTML`, `eval` or `new Function` in application code; `npm run security:check` fails CI if one appears or if the CSP weakens.
 - LLM keys and vault files are encrypted with the same non-extractable key.
+- Local email accounts store only a random salt and a PBKDF2-SHA-256 hash of the passphrase; the passphrase is never stored or transmitted. This is device-local convenience auth, not a substitute for device lock or full-disk encryption.
 
 **Server**
 - Helmet security headers, per-route rate limits (auth/payment), 1 MB body limit and request timeouts.
@@ -184,7 +194,7 @@ packages/shared-types    shared domain types
 
 ```bash
 npm run typecheck
-npm test             # memory engine + encrypted persistence
+npm test             # memory engine + encrypted persistence + API + local auth
 npm run test:solana  # payment gate
 npm run build
 npm run security:check  # DOM sinks, cleartext URLs, production CSP

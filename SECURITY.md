@@ -44,15 +44,18 @@ Practical guidance: use a dedicated browser profile for wallets and memory, keep
 
 ```
 default-src 'self'; base-uri 'self'; object-src 'none';
-script-src 'self' https://accounts.google.com https://apis.google.com;
-style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://www.gstatic.com;
+script-src 'self' https://accounts.google.com https://apis.google.com chrome-extension: moz-extension: safari-web-extension:;
+style-src 'self' 'unsafe-inline' https://accounts.google.com;
+img-src 'self' data: blob: https://www.gstatic.com;
 font-src 'self' data: https://fonts.gstatic.com;
-connect-src 'self' https://api.mainnet-beta.solana.com https://api.coingecko.com https://accounts.google.com https://oauth2.googleapis.com;
-frame-src https://accounts.google.com; worker-src 'self' blob:; manifest-src 'self'; form-action 'self'
+connect-src 'self' https://api.mainnet-beta.solana.com https://api.coingecko.com https://accounts.google.com https://oauth2.googleapis.com chrome-extension: moz-extension: safari-web-extension:;
+frame-src https://accounts.google.com chrome-extension: moz-extension: safari-web-extension:;
+worker-src 'self' blob:; manifest-src 'self'; form-action 'self'
 ```
 
 - No `unsafe-eval`, no `unsafe-inline` for scripts.
 - `style-src 'unsafe-inline'` is required by React inline styles; it is not a script-execution vector.
+- Wallet extensions inject their provider script (and sometimes an extension-origin iframe) into the page. The extension schemes are allowed for that reason. This does not permit inline or remote attacker-hosted JavaScript: an attacker cannot host code on an installed extension's origin, and a malicious extension already has host access to the page.
 - `vm-browserify` was excluded from the bundle so eval is absent entirely.
 - If you point `VITE_API_URL` or `VITE_SOLANA_RPC` at another origin, the build adds it to `connect-src`; re-run `npm run security:check` afterwards.
 
@@ -87,7 +90,9 @@ node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))" #
 ## Authentication
 
 - **Wallet**: `POST /auth/nonce` issues a random nonce (stored, 10-minute TTL). The client signs a human-readable message containing it. The server claims the nonce with a single atomic `UPDATE … WHERE used = 0`, checks the message contains it, then verifies the ed25519 signature over the exact bytes. No seed phrase, private key or password is ever sent.
-- **Google**: the ID token is verified with Google's `tokeninfo` endpoint. Set `GOOGLE_CLIENT_ID` to reject tokens minted for other clients.
+- **Google**: the ID token is verified with Google's `tokeninfo` endpoint. Set `GOOGLE_CLIENT_ID` to reject tokens minted for other clients. The web build needs `VITE_GOOGLE_CLIENT_ID`; without it the UI clearly offers local accounts and the demo instead of failing silently.
+- **Local email (web, device-local)**: the passphrase is hashed with PBKDF2-SHA-256 (210,000 iterations, 16-byte random salt) and only the salt/hash are stored in IndexedDB. The passphrase is never stored or transmitted. This is convenience authentication for a local-first app, not a cloud identity: it does not protect against an attacker who already controls the unlocked device or the browser origin. Memory remains encrypted at rest by the non-extractable key regardless.
+- **Session state**: the active profile is kept in IndexedDB for automatic restore. Disconnecting deletes only that active-session pointer, not the profile or memory, so signing in again restores the same agent.
 - **Tokens**: stateless HS256 JWT, `sub` = user id, expiry enforced, constant-time signature comparison.
 - **Rate limits**: 10 requests/minute per IP on nonce, wallet, Google and payment activation; 300/minute globally.
 - **Nonces** are single-use; stale rows are cleaned up.

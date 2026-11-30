@@ -1,3 +1,4 @@
+import { useCallback, useState } from 'react';
 import { motion } from 'framer-motion';
 import {
   Brain,
@@ -13,13 +14,21 @@ import {
 } from 'lucide-react';
 import { Entity } from '../components/Entity';
 import { Logo } from '../components/Logo';
+import { AuthDialog, type AuthMethod } from '../components/AuthDialog';
 import { useI18n } from '../i18n';
 import { useApp } from '../store';
 import { APP } from '../lib/config';
 
 export function Landing() {
   const { t, lang, setLang } = useI18n();
-  const { beginWallet, beginGoogle, enterDemo } = useApp();
+  const { enterDemo } = useApp();
+  const [authOpen, setAuthOpen] = useState(false);
+  const [authMethod, setAuthMethod] = useState<AuthMethod>('wallet');
+  const openAuth = useCallback((method: AuthMethod) => {
+    setAuthMethod(method);
+    setAuthOpen(true);
+  }, []);
+  const closeAuth = useCallback(() => setAuthOpen(false), []);
 
   return (
     <div className="landing">
@@ -56,10 +65,10 @@ export function Landing() {
           </h1>
           <p className="hero-sub">{t('landing.sub')}</p>
           <div className="cta-row">
-            <button className="btn btn-primary btn-lg" onClick={() => void beginWallet()}>
+            <button className="btn btn-primary btn-lg" onClick={() => openAuth('wallet')}>
               <Wallet size={17} /> {t('landing.connectWallet')}
             </button>
-            <button className="btn btn-ghost btn-lg" onClick={() => void beginGoogle()}>
+            <button className="btn btn-ghost btn-lg" onClick={() => openAuth('google')}>
               <Globe size={17} /> {t('landing.google')}
             </button>
             <button className="btn btn-ghost btn-lg" onClick={() => void enterDemo()}>
@@ -104,6 +113,8 @@ export function Landing() {
           <a href="https://solana.com" target="_blank" rel="noreferrer">Built on Solana</a>
         </span>
       </div>
+
+      <AuthDialog open={authOpen} initial={authMethod} onClose={closeAuth} />
     </div>
   );
 }

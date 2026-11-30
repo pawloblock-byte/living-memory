@@ -20,23 +20,66 @@ declare global {
     solana?: SolanaProvider;
     phantom?: { solana?: SolanaProvider };
     solflare?: SolanaProvider;
+    backpack?: { solana?: SolanaProvider };
     google?: any;
   }
 }
 
 export function getWalletProvider(): SolanaProvider | undefined {
   if (typeof window === 'undefined') return undefined;
-  return window.phantom?.solana ?? window.solflare ?? window.solana;
+  return window.phantom?.solana ?? window.solflare ?? window.backpack?.solana ?? window.solana;
 }
 
 export function hasWallet(): boolean {
   return !!getWalletProvider();
 }
 
+/**
+ * Extensions occasionally inject their provider after the page renders. Poll
+ * briefly so a click right after load still finds a wallet that is installed.
+ */
+export async function waitForWallet(timeoutMs = 900): Promise<SolanaProvider | undefined> {
+  const immediate = getWalletProvider();
+  if (immediate) return immediate;
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    await new Promise((resolve) => window.setTimeout(resolve, 80));
+    const provider = getWalletProvider();
+    if (provider) return provider;
+  }
+  return undefined;
+}
+
+export function isMobileDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return (
+    /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ||
+    // iPadOS 13+ reports a desktop Mac user agent but is still touch-first.
+    (/Macintosh/i.test(navigator.userAgent) && navigator.maxTouchPoints > 1)
+  );
+}
+
 export function solanaInstallLinks() {
   return {
     phantom: 'https://phantom.app/',
     solflare: 'https://solflare.com/',
+  };
+}
+
+/**
+ * Universal links that reopen the current page inside a wallet's in-app
+ * browser, where the wallet provider is injected. This is the supported path
+ * on mobile browsers, which cannot run wallet extensions.
+ */
+export function walletBrowseLinks() {
+  if (typeof window === 'undefined') {
+    return { phantom: 'https://phantom.app/', solflare: 'https://solflare.com/' };
+  }
+  const target = encodeURIComponent(window.location.href);
+  const ref = encodeURIComponent(window.location.origin);
+  return {
+    phantom: `https://phantom.app/ul/browse/${target}?ref=${ref}`,
+    solflare: `https://solflare.com/ul/v1/browse/${target}?ref=${ref}`,
   };
 }
 
@@ -57,7 +100,7 @@ export interface WalletSession {
  * exact same nonce is verified again by the API before a JWT is issued.
  */
 export async function connectWallet(nonce: string): Promise<WalletSession> {
-  const provider = getWalletProvider();
+  const provider = await waitForWallet();
   if (!provider) throw new Error('NO_WALLET');
   const conn = await provider.connect();
   const address = conn.publicKey.toString();
@@ -113,6 +156,67 @@ export interface GoogleProfile {
   picture?: string;
 }
 
+function decodeJwtPayload(token: string): string {
+  const part = token.split('.')[1] ?? '';
+  const b64 = part.replace(/-/g, '+').replace(/_/g, '/');
+  const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+  return decodeURIComponent(
+    Array.from(atob(padded))
+      .map((c) => '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2))
+      .join(''),
+  );
+}
+
+function profileFromCredential(credential: string): GoogleProfile {
+  const payload = JSON.parse(decodeJwtPayload(credential));
+  if (!payload?.sub) throw new Error('GOOGLE_BAD_CREDENTIAL');
+  return { sub: payload.sub, email: payload.email, name: payload.name, picture: payload.picture };
+}
+
+export interface GoogleButtonOptions {
+  text?: 'continue_with' | 'signin_with' | 'signup_with';
+  width?: number;
+}
+
+/**
+ * Render Google's real button into a container. Using the rendered button
+ * preserves the user gesture, unlike programmatic One Tap prompts which are
+ * often suppressed by mobile browsers and in-app webviews.
+ */
+export async function renderGoogleButton(
+  parent: HTMLElement,
+  clientId: string,
+  onCredential: (profile: GoogleProfile) => void,
+  onError: (message: string) => void,
+  options: GoogleButtonOptions = {},
+): Promise<void> {
+  if (!clientId) throw new Error('NO_GOOGLE_CLIENT_ID');
+  await loadGis();
+  parent.replaceChildren();
+  window.google.accounts.id.initialize({
+    client_id: clientId,
+    callback: (res: { credential: string }) => {
+      try {
+        onCredential(profileFromCredential(res.credential));
+      } catch (err) {
+        onError(err instanceof Error ? err.message : 'GOOGLE_BAD_CREDENTIAL');
+      }
+    },
+    auto_select: false,
+    cancel_on_tap_outside: true,
+  });
+  const width = Math.max(220, Math.min(options.width ?? 320, parent.clientWidth || 320));
+  window.google.accounts.id.renderButton(parent, {
+    theme: 'filled_black',
+    size: 'large',
+    shape: 'pill',
+    text: options.text ?? 'continue_with',
+    logo_alignment: 'left',
+    width,
+  });
+}
+
+/** Programmatic fallback used outside the auth dialog. Prefer renderGoogleButton. */
 export async function signInWithGoogle(clientId: string): Promise<GoogleProfile> {
   if (!clientId) throw new Error('NO_GOOGLE_CLIENT_ID');
   await loadGis();
@@ -135,19 +239,7 @@ export async function signInWithGoogle(clientId: string): Promise<GoogleProfile>
     });
     window.google.accounts.id.renderButton(document.createElement('div'), {});
   });
-  const payload = JSON.parse(decodeJwtPayload(credential));
-  return { sub: payload.sub, email: payload.email, name: payload.name, picture: payload.picture };
-}
-
-function decodeJwtPayload(token: string): string {
-  const part = token.split('.')[1] ?? '';
-  const b64 = part.replace(/-/g, '+').replace(/_/g, '/');
-  const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
-  return decodeURIComponent(
-    Array.from(atob(padded))
-      .map((c) => '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2))
-      .join(''),
-  );
+  return profileFromCredential(credential);
 }
 
 /* ------------------------------------------------------------------ */

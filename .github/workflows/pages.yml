@@ -26,6 +26,9 @@ jobs:
       - run: npm ci
       - name: Build static site (base path /living-memory/)
         run: npm run build:pages
+        env:
+          # Optional: add this repository secret to enable Google sign-in.
+          VITE_GOOGLE_CLIENT_ID: ${{ secrets.VITE_GOOGLE_CLIENT_ID }}
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:

@@ -83,9 +83,10 @@ Uniform `LLMAdapter` interface with `chat(messages, options)`:
 
 ## Web app
 
-- `src/store.tsx` — `AppProvider`: profiles (`profile:<userId>` in IndexedDB), auth (wallet, Google, demo), onboarding, chat orchestration, subscription, export/import, hourly maintenance.
+- `src/store.tsx` — `AppProvider`: profiles (`profile:<userId>` in IndexedDB), auth (wallet, Google, device-local email, demo), onboarding, chat orchestration, subscription, export/import, hourly maintenance. The active profile is stored separately for automatic restore; disconnect clears only that pointer, preserving the profile and encrypted memory.
 - `src/lib/crypto.ts` — a non-extractable AES-256-GCM `CryptoKey` held in IndexedDB encrypts the **entire engine snapshot**, LLM keys and vault files. Keys never leave the device. This protects data at rest; it cannot stop active XSS from calling decrypt while the app is open (see SECURITY.md).
-- `src/lib/wallet.ts` — wallet connect, ed25519 signature verification, Google GIS, SOL price + payment, explorer links.
+- `src/lib/wallet.ts` — wallet connect, provider detection/polling, mobile wallet deep links, ed25519 signature verification, Google GIS button rendering, SOL price + payment, explorer links.
+- `src/lib/localAuth.ts` — device-local email accounts: PBKDF2-SHA-256 (210k iterations, random salt), constant-time hash comparison, no passphrase storage.
 - `src/lib/idb.ts` — a tiny promise wrapper over IndexedDB.
 - `src/views/*` — Overview, Memory, Projects, Sessions, Vault, Maintenance, Subscription, Settings.
 - `src/i18n.tsx` — English/Arabic dictionaries; `dir="rtl"` is applied automatically for Arabic; default follows the browser locale.

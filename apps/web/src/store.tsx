@@ -32,9 +32,10 @@ import {
   type AccessDecision,
 } from '@living-memory/solana-gate';
 import { APP, STORAGE_KEYS } from './lib/config';
-import { idbGet, idbSet } from './lib/idb';
+import { idbDel, idbGet, idbSet } from './lib/idb';
 import { decryptString, encryptString, randomNonce, snapshotEncryptor, type EncryptedBlob } from './lib/crypto';
-import { connectWallet, paySubscription, signInWithGoogle, disconnectWallet } from './lib/wallet';
+import { connectWallet, paySubscription, signInWithGoogle, disconnectWallet, type GoogleProfile } from './lib/wallet';
+import { createLocalAccount, verifyLocalAccount } from './lib/localAuth';
 import { seedDemo } from './lib/seed';
 
 export type View =
@@ -47,14 +48,20 @@ export type View =
   | 'subscription'
   | 'settings';
 
-export type IdentityKind = 'wallet' | 'google' | 'demo';
+export type IdentityKind = 'wallet' | 'google' | 'demo' | 'local';
 
 export interface Identity {
   kind: IdentityKind;
   walletAddress?: string;
   googleSub?: string;
+  localId?: string;
   displayName?: string;
   signature?: string;
+}
+
+export interface AuthResult {
+  ok: boolean;
+  error?: string;
 }
 
 export interface AppSettings {
@@ -107,8 +114,9 @@ export interface AppContextValue {
   clearChat: () => void;
   toast: Toast | null;
   notify: (message: string, kind?: 'ok' | 'err') => void;
-  beginWallet: () => Promise<void>;
-  beginGoogle: () => Promise<void>;
+  beginWallet: () => Promise<AuthResult>;
+  beginGoogle: (profile?: GoogleProfile) => Promise<AuthResult>;
+  beginLocal: (input: { email: string; passphrase: string; create: boolean; displayName?: string }) => Promise<void>;
   enterDemo: () => Promise<void>;
   completeOnboarding: (settings: AppSettings, seed: boolean) => Promise<void>;
   cancelOnboarding: () => void;
@@ -137,6 +145,7 @@ function uid(prefix: string): string {
 function identityUserId(identity: Identity): string {
   if (identity.kind === 'wallet' && identity.walletAddress) return `sol:${identity.walletAddress}`;
   if (identity.kind === 'google' && identity.googleSub) return `google:${identity.googleSub}`;
+  if (identity.kind === 'local' && identity.localId) return `local:${identity.localId}`;
   return 'demo:local';
 }
 
@@ -298,13 +307,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [finishSetup],
   );
 
-  const beginWallet = useCallback(async () => {
+  const beginWallet = useCallback(async (): Promise<AuthResult> => {
     try {
       const nonce = `Living Memory wants you to sign in.\n\nNonce: ${randomNonce()}\nIssued: ${new Date().toISOString()}\n\nThis signature proves you own this wallet. It costs nothing.`;
       const session = await connectWallet(nonce);
       if (!session.verified) {
         notify('Wallet signature could not be verified.', 'err');
-        return;
+        return { ok: false, error: 'WALLET_BAD_SIGNATURE' };
       }
       await restoreOrOnboard({
         kind: 'wallet',
@@ -312,31 +321,52 @@ export function AppProvider({ children }: { children: ReactNode }) {
         displayName: `Wallet ${session.address.slice(0, 4)}…${session.address.slice(-4)}`,
         signature: session.signature,
       });
+      return { ok: true };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (msg === 'NO_WALLET') notify('No Solana wallet detected. Install Phantom or Solflare.', 'err');
       else if (msg === 'WALLET_CANNOT_SIGN') notify('This wallet cannot sign messages.', 'err');
       else notify(msg, 'err');
+      return { ok: false, error: msg };
     }
   }, [notify, restoreOrOnboard]);
 
-  const beginGoogle = useCallback(async () => {
-    try {
-      const profile = await signInWithGoogle(APP.googleClientId);
-      await restoreOrOnboard({
-        kind: 'google',
-        googleSub: profile.sub,
-        displayName: profile.name || profile.email || 'Google user',
-      });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg === 'NO_GOOGLE_CLIENT_ID') {
-        notify('Google sign-in needs VITE_GOOGLE_CLIENT_ID. Use the live demo meanwhile.', 'err');
-      } else {
-        notify(msg === 'GOOGLE_DISMISSED' ? 'Google sign-in was dismissed.' : msg, 'err');
+  const beginGoogle = useCallback(
+    async (profile?: GoogleProfile): Promise<AuthResult> => {
+      try {
+        const account = profile ?? (await signInWithGoogle(APP.googleClientId));
+        await restoreOrOnboard({
+          kind: 'google',
+          googleSub: account.sub,
+          displayName: account.name || account.email || 'Google user',
+        });
+        return { ok: true };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg === 'NO_GOOGLE_CLIENT_ID') {
+          notify('Google sign-in needs VITE_GOOGLE_CLIENT_ID. Use a local account or the demo.', 'err');
+        } else {
+          notify(msg === 'GOOGLE_DISMISSED' ? 'Google sign-in was dismissed.' : msg, 'err');
+        }
+        return { ok: false, error: msg };
       }
-    }
-  }, [notify, restoreOrOnboard]);
+    },
+    [notify, restoreOrOnboard],
+  );
+
+  const beginLocal = useCallback(
+    async (input: { email: string; passphrase: string; create: boolean; displayName?: string }) => {
+      const account = input.create
+        ? await createLocalAccount(input.email, input.passphrase, input.displayName)
+        : await verifyLocalAccount(input.email, input.passphrase);
+      await restoreOrOnboard({
+        kind: 'local',
+        localId: account.email,
+        displayName: account.displayName,
+      });
+    },
+    [restoreOrOnboard],
+  );
 
   const enterDemo = useCallback(async () => {
     await restoreOrOnboard({ kind: 'demo', displayName: 'Guest Explorer' });
@@ -355,6 +385,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const logout = useCallback(async () => {
     await disconnectWallet();
     await engine.flush();
+    // Clear auto-login only. The profile and its encrypted snapshot stay on
+    // this device so the user can sign back in with the same account.
+    await idbDel('kv', STORAGE_KEYS.config).catch((err) => console.warn('could not clear session', err));
     setConfig(null);
     setPending(null);
     setChatLog([]);
@@ -642,6 +675,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     notify,
     beginWallet,
     beginGoogle,
+    beginLocal,
     enterDemo,
     completeOnboarding,
     cancelOnboarding,
