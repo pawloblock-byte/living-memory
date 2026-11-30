@@ -12,6 +12,7 @@ import {
   verifySolTransfer,
 } from '@living-memory/solana-gate';
 import {
+  claimPayment,
   DbStateStore,
   consumeNonceRow,
   createDriver,
@@ -79,6 +80,21 @@ function ownedAgent(user: StoredUser, agentId: string): Agent | null {
 function providerOf(agent: Agent): ProviderId {
   const p = (agent.modelProvider || 'mock') as ProviderId;
   return (['openai', 'anthropic', 'google', 'local', 'mock'].includes(p) ? p : 'mock') as ProviderId;
+}
+
+async function currentSolUsd(): Promise<number> {
+  const fallback = Number(process.env.SOL_USD || PLAN.solUsdFallback) || 180;
+  try {
+    const res = await fetch('https://api.coingecko.com/api/v3/simple/price?ids=solana&vs_currencies=usd', {
+      signal: AbortSignal.timeout(3500),
+    });
+    if (!res.ok) return fallback;
+    const data = (await res.json()) as { solana?: { usd?: number } };
+    const price = data.solana?.usd;
+    return typeof price === 'number' && price > 0 ? price : fallback;
+  } catch {
+    return fallback;
+  }
 }
 
 async function adapterFor(user: StoredUser, agent: Agent, model?: string) {
@@ -518,7 +534,9 @@ async function buildServer() {
     const { signature } = (req.body ?? {}) as { signature?: string };
     if (!signature) return reply.code(400).send({ error: 'signature is required' });
     const sub = await currentSubscription(user);
-    const lamports = usdToLamports(PLAN.priceUsd, Number(process.env.SOL_USD || PLAN.solUsdFallback));
+    const solUsd = await currentSolUsd();
+    // 3% tolerance for price movement between quote and confirmation.
+    const lamports = Math.floor(usdToLamports(PLAN.priceUsd, solUsd) * 0.97);
     const verified = await verifySolTransfer({
       signature,
       expectedRecipient: PLAN.treasury,
@@ -527,6 +545,9 @@ async function buildServer() {
       rpcUrl: PLAN.rpcUrl,
     });
     if (!verified.ok) return reply.code(402).send({ error: `payment not verified: ${verified.reason}` });
+    if (!(await claimPayment(driver, signature, user.id))) {
+      return reply.code(409).send({ error: 'this payment signature was already used by another account' });
+    }
     const updated = activateSubscription(sub, { signature, now: Date.now(), periodDays: PLAN.periodDays, plan: PLAN });
     await saveSubscriptionRow(driver, user.id, updated);
     return { subscription: updated, access: evaluateAccess(updated, Date.now(), PLAN), verified };

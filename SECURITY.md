@@ -48,12 +48,13 @@ node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))" #
 2. The wallet signs and submits it.
 3. The server independently verifies the transaction via JSON-RPC `getTransaction`: success, recipient, minimum lamports (converted from USD with the configured SOL price) and sender. Three retries for propagation.
 4. Only then is the subscription activated.
+5. Each signature is claimed once in `used_payments`; replaying a public transaction from a block explorer cannot activate a different account.
 
 The treasury address is configuration. It is never rendered in the UI. The browser fallback exists so the static demo can build a transfer, but self-hosters should set their own via `VITE_TREASURY_ADDRESS` / `TREASURY_ADDRESS`.
 
 **Limitations, stated honestly:**
 - There is no automatic on-chain recurring billing yet (Solana Subscriptions program is on the roadmap). Renewal requires a new verified payment.
-- USD→SOL conversion uses a configured price with a fallback; a payment that underpay due to volatility is rejected. Overpayment is accepted up to the exact transaction.
+- USD→SOL conversion uses the live SOL price at verification (CoinGecko), with a configured fallback and a 3% tolerance for price movement between quote and confirmation. A payment that underpay beyond tolerance is rejected.
 - An on-chain transfer is final. Refunds are a manual, policy-level operation.
 
 ## Server deployment checklist

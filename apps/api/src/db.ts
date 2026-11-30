@@ -89,6 +89,11 @@ export async function initSchema(db: Driver): Promise<void> {
       created_at BIGINT NOT NULL,
       used INTEGER NOT NULL DEFAULT 0
     );
+    CREATE TABLE IF NOT EXISTS used_payments (
+      signature TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      created_at BIGINT NOT NULL
+    );
     CREATE INDEX IF NOT EXISTS idx_users_wallet ON app_users (wallet_address);
     CREATE INDEX IF NOT EXISTS idx_users_google ON app_users (google_sub);
   `);
@@ -194,4 +199,15 @@ export async function consumeNonceRow(db: Driver, nonce: string, maxAgeMs = 10 *
   await db.run('UPDATE nonces SET used = 1 WHERE nonce = ?', [nonce]);
   await db.run('DELETE FROM nonces WHERE created_at < ?', [Date.now() - 24 * 3600_000]);
   return true;
+}
+
+
+/** Claim an on-chain signature exactly once. Idempotent for the same user. */
+export async function claimPayment(db: Driver, signature: string, userId: string): Promise<boolean> {
+  await db.run(
+    'INSERT INTO used_payments (signature, user_id, created_at) VALUES (?, ?, ?) ON CONFLICT (signature) DO NOTHING',
+    [signature, userId, Date.now()],
+  );
+  const rows = await db.all<{ user_id: string }>('SELECT user_id FROM used_payments WHERE signature = ?', [signature]);
+  return rows[0]?.user_id === userId;
 }
