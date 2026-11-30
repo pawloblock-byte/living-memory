@@ -1,6 +1,6 @@
 import nacl from 'tweetnacl';
 import bs58 from 'bs58';
-import { Connection, PublicKey, SystemProgram, Transaction } from '@solana/web3.js';
+import { Connection, PublicKey, SystemProgram, Transaction, TransactionInstruction } from '@solana/web3.js';
 import { APP } from './config';
 import { usdToLamports } from '@living-memory/solana-gate';
 
@@ -270,6 +270,35 @@ export interface PaymentResult {
   usd: number;
 }
 
+export interface ServerPaymentIntent {
+  recipient: string;
+  amountLamports: number;
+  reference: string;
+  memo: string;
+}
+
+const MEMO_PROGRAM_ID = new PublicKey('MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr');
+
+async function sendTransaction(
+  tx: Transaction,
+  connection: Connection,
+): Promise<string> {
+  const provider = getWalletProvider();
+  if (!provider) throw new Error('NO_WALLET');
+  let signature: string;
+  if (provider.signAndSendTransaction) {
+    const res = await provider.signAndSendTransaction(tx);
+    signature = typeof res === 'string' ? res : res.signature;
+  } else if (provider.signTransaction) {
+    const signed = await provider.signTransaction(tx);
+    signature = await connection.sendRawTransaction(signed.serialize(), { skipPreflight: false });
+  } else {
+    throw new Error('WALLET_CANNOT_SIGN_TX');
+  }
+  await connection.confirmTransaction(signature, 'confirmed').catch(() => undefined);
+  return signature;
+}
+
 /**
  * Builds a SOL transfer to the service treasury, asks the user's wallet to
  * approve it, and returns the transaction signature for verification.
@@ -304,6 +333,42 @@ export async function paySubscription(usd: number): Promise<PaymentResult> {
   }
   await connection.confirmTransaction(signature, 'confirmed').catch(() => undefined);
   return { signature, solUsd, lamports, usd };
+}
+
+/**
+ * Pay a server-issued intent. The reference account and memo bind this exact
+ * transaction to one intent, so the server can reject replays and mismatches.
+ */
+export async function payIntent(intent: ServerPaymentIntent): Promise<PaymentResult> {
+  const provider = getWalletProvider();
+  if (!provider) throw new Error('NO_WALLET');
+  let address = provider.publicKey?.toString();
+  if (!address) {
+    const conn = await provider.connect();
+    address = conn.publicKey.toString();
+  }
+  const connection = new Connection(APP.rpcUrl, 'confirmed');
+  const from = new PublicKey(address);
+  const to = new PublicKey(intent.recipient);
+  const reference = new PublicKey(intent.reference);
+  const tx = new Transaction().add(
+    SystemProgram.transfer({ fromPubkey: from, toPubkey: to, lamports: intent.amountLamports }),
+    new TransactionInstruction({
+      keys: [{ pubkey: reference, isSigner: false, isWritable: false }],
+      programId: MEMO_PROGRAM_ID,
+      data: new TextEncoder().encode(intent.memo) as unknown as Buffer,
+    }),
+  );
+  const { blockhash } = await connection.getLatestBlockhash('confirmed');
+  tx.recentBlockhash = blockhash;
+  tx.feePayer = from;
+  const signature = await sendTransaction(tx, connection);
+  return {
+    signature,
+    solUsd: 0,
+    lamports: intent.amountLamports,
+    usd: 0,
+  };
 }
 
 export function explorerTx(sig: string): string {

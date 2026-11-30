@@ -153,6 +153,26 @@ async function main() {
     assert.ok(hits.some((h) => h.memory.content.includes('Portable memory fact')));
   });
 
+  await ok('per-user export/import replaces only that user slice', async () => {
+    const engine = await new LivingMemoryEngine(new MemoryPersistence()).init();
+    await engine.ensureAgent({ id: 'user-a-agent', userId: 'user-a', name: 'A' });
+    await engine.ensureAgent({ id: 'user-b-agent', userId: 'user-b', name: 'B' });
+    await engine.retain({ agentId: 'user-a-agent', type: 'semantic', network: 'world', content: 'User A portable fact.' });
+    await engine.retain({ agentId: 'user-b-agent', type: 'semantic', network: 'world', content: 'User B private fact.' });
+    const json = engine.exportUser('user-a');
+    assert.ok(!json.includes('User B private fact'));
+
+    const engine2 = await new LivingMemoryEngine(new MemoryPersistence()).init();
+    await engine2.ensureAgent({ id: 'user-b-agent', userId: 'user-b', name: 'B' });
+    await engine2.retain({ agentId: 'user-b-agent', type: 'semantic', network: 'world', content: 'User B stays local.' });
+    await engine2.importUserState(json, 'user-a');
+    const a = await engine2.recall({ agentId: 'user-a-agent', query: 'portable fact', limit: 3 });
+    assert.ok(a.some((h) => h.memory.content.includes('User A portable fact')));
+    const b = await engine2.recall({ agentId: 'user-b-agent', query: 'stays local', limit: 3 });
+    assert.ok(b.some((h) => h.memory.content.includes('User B stays local')));
+    await assert.rejects(() => engine2.importUserState('{"memories":{}}', 'user-a'), /invalid memory export/);
+  });
+
   await ok('import rejects malformed state and ignores prototype keys', async () => {
     const engine = await new LivingMemoryEngine(new MemoryPersistence()).init();
     await assert.rejects(() => engine.importState('{"memories":{}}'), /invalid memory export/);

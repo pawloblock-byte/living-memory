@@ -117,6 +117,16 @@ export interface VerifyPaymentInput {
   expectedRecipient: string;
   minLamports: number;
   expectedSender?: string;
+  /** Solana Pay reference key that must be present in the transaction. */
+  reference?: string;
+  /** Memo text that must be present in an SPL Memo instruction. */
+  memoIncludes?: string;
+  /** Reject transactions older than this many milliseconds. */
+  maxAgeMs?: number;
+  /** Reject transactions whose block time predates this epoch millis. */
+  minBlockTimeMs?: number;
+  /** Server billing should use finalized; the local demo may use confirmed. */
+  commitment?: 'confirmed' | 'finalized';
   rpcUrl?: string;
   network?: PlanConfig['network'];
 }
@@ -127,11 +137,23 @@ export interface VerifyPaymentResult {
   lamportsReceived?: number;
   sender?: string;
   slot?: number;
+  blockTime?: number;
+}
+
+interface ParsedInstruction {
+  program?: string;
+  programId?: string;
+  parsed?: unknown;
+  accounts?: string[];
 }
 
 /**
  * Verify a SOL transfer on-chain using the JSON-RPC `getTransaction` method.
  * Used by the API before activating a subscription. Never trusts client input.
+ *
+ * For payment intents, pass `reference` and `memoIncludes`: this binds the
+ * transaction to one server-issued intent, so a valid signature cannot be
+ * replayed against a different account or a different plan.
  */
 export async function verifySolTransfer(input: VerifyPaymentInput): Promise<VerifyPaymentResult> {
   const rpcUrl = input.rpcUrl ?? PRO_PLAN.rpcUrl;
@@ -143,21 +165,67 @@ export async function verifySolTransfer(input: VerifyPaymentInput): Promise<Veri
         jsonrpc: '2.0',
         id: 1,
         method: 'getTransaction',
-        params: [input.signature, { encoding: 'jsonParsed', maxSupportedTransactionVersion: 0, commitment: 'confirmed' }],
+        params: [
+          input.signature,
+          {
+            encoding: 'jsonParsed',
+            maxSupportedTransactionVersion: 0,
+            commitment: input.commitment ?? 'confirmed',
+          },
+        ],
       }),
     });
     const json = (await res.json()) as {
       result?: {
         slot: number;
+        blockTime?: number | null;
         meta?: { err: unknown; innerInstructions?: unknown[]; preBalances: number[]; postBalances: number[] };
-        transaction: { message: { accountKeys: { pubkey: string }[] } };
+        transaction: {
+          message: {
+            accountKeys: { pubkey: string }[];
+            instructions?: ParsedInstruction[];
+          };
+        };
       };
       error?: { message: string };
     };
     if (json.error) return { ok: false, reason: json.error.message };
-    if (!json.result) return { ok: false, reason: 'transaction not found or not confirmed yet' };
+    if (!json.result) return { ok: false, reason: 'transaction not found or not finalized yet' };
     if (json.result.meta?.err) return { ok: false, reason: 'transaction failed on-chain' };
+
+    const blockTime = json.result.blockTime ?? undefined;
+    if (blockTime) {
+      const blockMs = blockTime * 1000;
+      if (input.minBlockTimeMs && blockMs < input.minBlockTimeMs) {
+        return { ok: false, reason: 'transaction predates this payment intent' };
+      }
+      if (input.maxAgeMs && Date.now() - blockMs > input.maxAgeMs) {
+        return { ok: false, reason: 'transaction is too old' };
+      }
+    } else if (input.maxAgeMs || input.minBlockTimeMs) {
+      return { ok: false, reason: 'transaction has no finalized block time' };
+    }
+
     const keys = json.result.transaction.message.accountKeys;
+    if (input.reference && !keys.some((k) => k.pubkey === input.reference)) {
+      return { ok: false, reason: 'payment reference not present in transaction' };
+    }
+    if (input.memoIncludes) {
+      const memos = (json.result.transaction.message.instructions ?? [])
+        .map((ix) => {
+          if (typeof ix.parsed === 'string') return ix.parsed;
+          if (ix.parsed && typeof ix.parsed === 'object' && 'memo' in ix.parsed) {
+            return String((ix.parsed as { memo?: unknown }).memo ?? '');
+          }
+          return '';
+        })
+        .filter(Boolean)
+        .join('\n');
+      if (!memos.includes(input.memoIncludes)) {
+        return { ok: false, reason: 'payment memo does not match this intent' };
+      }
+    }
+
     const idx = keys.findIndex((k) => k.pubkey === input.expectedRecipient);
     if (idx < 0) return { ok: false, reason: 'recipient not present in transaction' };
     const pre = json.result.meta?.preBalances[idx] ?? 0;
@@ -166,7 +234,7 @@ export async function verifySolTransfer(input: VerifyPaymentInput): Promise<Veri
     const sender = keys[0]?.pubkey;
     if (received < input.minLamports) return { ok: false, reason: `underpaid: received ${received} lamports, need ${input.minLamports}` };
     if (input.expectedSender && sender !== input.expectedSender) return { ok: false, reason: 'sender mismatch' };
-    return { ok: true, reason: 'verified', lamportsReceived: received, sender, slot: json.result.slot };
+    return { ok: true, reason: 'verified', lamportsReceived: received, sender, slot: json.result.slot, blockTime };
   } catch (err) {
     return { ok: false, reason: err instanceof Error ? err.message : 'verification error' };
   }

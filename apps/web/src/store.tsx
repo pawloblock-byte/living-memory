@@ -34,7 +34,8 @@ import {
 import { APP, STORAGE_KEYS } from './lib/config';
 import { idbDel, idbGet, idbSet } from './lib/idb';
 import { decryptString, encryptString, randomNonce, snapshotEncryptor, type EncryptedBlob } from './lib/crypto';
-import { connectWallet, paySubscription, signInWithGoogle, disconnectWallet, type GoogleProfile } from './lib/wallet';
+import { connectWallet, payIntent, paySubscription, signInWithGoogle, disconnectWallet, type GoogleProfile } from './lib/wallet';
+import { ApiError, confirmProPayment, createProIntent, loginWalletWithApi } from './lib/api';
 import { createLocalAccount, verifyLocalAccount } from './lib/localAuth';
 import { seedDemo } from './lib/seed';
 
@@ -47,6 +48,7 @@ export type View =
   | 'vault'
   | 'maintenance'
   | 'subscription'
+  | 'cloud'
   | 'guide'
   | 'whitepaper'
   | 'settings';
@@ -82,6 +84,7 @@ export interface Profile {
   displayName: string;
   settings: AppSettings;
   subscription: Subscription;
+  pendingPayment?: { intentId: string; signature: string; createdAt: number };
   createdAt: number;
 }
 
@@ -539,8 +542,47 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const subscribeWithWallet = useCallback(async () => {
     if (!config) throw new Error('No agent');
+
+    // Server-verified billing: quote -> wallet payment -> server confirmation.
+    // The server is the source of truth for paid access.
+    if (APP.apiUrl) {
+      if (config.identity.kind !== 'wallet' || !config.identity.walletAddress) {
+        throw new Error('Sign in with a Solana wallet to use server-verified billing.');
+      }
+      const { token } = await loginWalletWithApi();
+      let intentId = config.pendingPayment?.intentId;
+      let signature = config.pendingPayment?.signature;
+
+      if (!intentId || !signature) {
+        const { intent } = await createProIntent(token);
+        const payment = await payIntent(intent);
+        intentId = intent.id;
+        signature = payment.signature;
+        await persistProfile({
+          ...config,
+          pendingPayment: { intentId, signature, createdAt: Date.now() },
+        });
+      }
+
+      try {
+        const result = await confirmProPayment(token, intentId, signature);
+        await persistProfile({
+          ...config,
+          subscription: result.subscription,
+          pendingPayment: undefined,
+        });
+        refresh();
+        return signature;
+      } catch (err) {
+        if (err instanceof ApiError && (err.status === 410 || err.status === 409)) {
+          await persistProfile({ ...config, pendingPayment: undefined });
+        }
+        throw err;
+      }
+    }
+
+    // Local demo mode: no API configured, so activation is device-local.
     const payment = await paySubscription(APP.plan.priceUsd);
-    // Verify on-chain (best effort, retried) before granting access.
     let verified = false;
     let reason = '';
     for (let i = 0; i < 3 && !verified; i++) {

@@ -69,6 +69,7 @@ export function GuideView({ publicMode = false }: { publicMode?: boolean }) {
               ['maintenance', 'Maintenance and reflection'],
               ['subscription', 'Subscription and payment'],
               ['backup', 'Export, import and backup'],
+              ['cloud', 'Cloud sync and teams'],
               ['troubleshooting', 'Troubleshooting'],
               ['privacy', 'Privacy and security'],
             ].map(([id, label]) => (
@@ -257,6 +258,20 @@ export function GuideView({ publicMode = false }: { publicMode?: boolean }) {
             <div className="note danger">
               <Upload size={15} />
               <span>Treat an export like a private diary. It is not encrypted by the app after export. Do not upload it to public services or share it with anyone you do not trust.</span>
+            </div>
+          </Section>
+
+          <Section id="cloud" title="Cloud sync and teams" icon={<Cloud size={18} />}>
+            <p>Cloud sync is optional. The local-first build keeps working without it; connect a deployed API to back up, restore and share memory.</p>
+            <Steps>
+              <li>Set <span className="mono">VITE_API_URL</span> at build time and deploy the API with PostgreSQL.</li>
+              <li>Open <strong>Cloud</strong> and sign one message with a Solana wallet.</li>
+              <li>Use <strong>Backup now</strong> to upload an encrypted snapshot of your local memory.</li>
+              <li>Create a team, add members by wallet, and share the current agent as member or viewer.</li>
+            </Steps>
+            <div className="note">
+              <ShieldCheck size={15} />
+              <span>Backups are encrypted at rest on the server. Restoring and exporting your own memory are never paywalled. Team viewers are read-only through both the REST API and MCP.</span>
             </div>
           </Section>
 

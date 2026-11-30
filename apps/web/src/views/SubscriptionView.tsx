@@ -31,11 +31,18 @@ export function SubscriptionView() {
 
   if (!config || !access) return null;
   const sol = usdToLamports(APP.plan.priceUsd, price) / 1_000_000_000;
-  const canPay = hasWallet();
+  const serverBilling = !!APP.apiUrl;
+  const walletIdentity = config.identity.kind === 'wallet';
+  const canPay = hasWallet() && (!serverBilling || walletIdentity);
+  const blockedReason = !hasWallet()
+    ? t('sub.noWallet')
+    : serverBilling && !walletIdentity
+      ? t('sub.walletOnly')
+      : '';
 
   const pay = async () => {
     if (!canPay) {
-      notify(t('sub.noWallet'), 'err');
+      notify(blockedReason || t('sub.noWallet'), 'err');
       return;
     }
     setBusy(true);
@@ -93,8 +100,14 @@ export function SubscriptionView() {
             {busy ? t('sub.paying') : access.state === 'active' ? t('sub.renew') : t('sub.subscribe')}
           </button>
           <div className="faint tiny" style={{ textAlign: 'center', marginTop: 10 }}>
-            {canPay ? t('sub.autoRenewNote') : t('sub.noWallet')}
+            {canPay ? (serverBilling ? t('sub.serverNote') : t('sub.demoNote')) : blockedReason}
           </div>
+          {config.pendingPayment && (
+            <div className="note warn" style={{ marginTop: 12 }}>
+              <RefreshCw size={15} />
+              <span>{t('sub.pendingNote')}</span>
+            </div>
+          )}
         </div>
 
         <div className="stack">

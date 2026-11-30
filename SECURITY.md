@@ -21,7 +21,7 @@ Do not open a public issue for a vulnerability. Contact the maintainers privatel
 | Memory contents | Active XSS, malicious extension | Strict CSP, no HTML sinks, tiny no-third-party bundle, CI sink gate — reduces but cannot eliminate |
 | LLM API keys | Storage exfiltration | Encrypted with the same non-extractable browser key / `MASTER_KEY`-derived key on the server; never logged or returned |
 | Account identity | Signature replay, impersonation | Single-use nonce claimed atomically, 10-minute TTL, ed25519 verify, HMAC JWT with expiry |
-| Payments | Fake activation, wrong recipient, replay | Server calls `getTransaction`; verifies success, recipient, amount and sender; one signature activates one account |
+| Payments | Fake activation, wrong recipient, replay, underpayment | Server-issued intent + finalized `getTransaction`; verifies recipient, amount, sender, reference, memo and block time; one signature and one intent activate once |
 | Cross-user access | IDOR on agents/memories | Ownership check on every agent route |
 | Vault files | Plaintext exposure | Encrypted client-side before writing to IndexedDB |
 | Supply chain | Compromised dependency / injected script | No third-party runtime JS except Google sign-in; `npm audit` + source/CSP gate in CI; lockfile committed |
@@ -70,6 +70,9 @@ worker-src 'self' blob:; manifest-src 'self'; form-action 'self'
 - Legacy plaintext snapshots are encrypted on first load; no manual migration.
 - LLM API keys and vault blobs use the same key.
 - The snapshot includes embeddings, memories, projects, sessions and logs — everything the agent knows.
+- Server snapshots are per-user and require authentication; creating cloud snapshots requires active Pro access, while restoring/exporting your own snapshot is free.
+- Snapshot bodies are AES-256-GCM encrypted at rest with `MASTER_KEY`; list endpoints expose metadata only, and fetch/restore decrypt after ownership checks.
+- Team access is role-based (`owner`, `admin`, `member`, `viewer`). Viewers cannot write through REST or MCP; only agent owners can share/unshare agents; member and share changes are audited. The team owner cannot be removed.
 - The key lives in the app's IndexedDB `crypto` store. Clearing site data or deleting that store makes the encrypted snapshot unrecoverable, by design. Export your mind before wiping browser data.
 
 ### Server
@@ -94,7 +97,7 @@ node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))" #
 - **Local email (web, device-local)**: the passphrase is hashed with PBKDF2-SHA-256 (210,000 iterations, 16-byte random salt) and only the salt/hash are stored in IndexedDB. The passphrase is never stored or transmitted. This is convenience authentication for a local-first app, not a cloud identity: it does not protect against an attacker who already controls the unlocked device or the browser origin. Memory remains encrypted at rest by the non-extractable key regardless.
 - **Session state**: the active profile is kept in IndexedDB for automatic restore. Disconnecting deletes only that active-session pointer, not the profile or memory, so signing in again restores the same agent.
 - **Tokens**: stateless HS256 JWT, `sub` = user id, expiry enforced, constant-time signature comparison.
-- **Rate limits**: 10 requests/minute per IP on nonce, wallet, Google and payment activation; 300/minute globally.
+- **Rate limits**: 10 requests/minute per IP on nonce, wallet, Google and payment intents; 20/minute on confirmation; 300/minute globally.
 - **Nonces** are single-use; stale rows are cleaned up.
 
 ## API hardening
@@ -107,13 +110,14 @@ node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))" #
 
 ## Payments
 
-1. The browser builds a SOL transfer to the treasury on **mainnet-beta**.
-2. The wallet signs and submits it.
-3. The server independently verifies it with JSON-RPC `getTransaction`: success, recipient, minimum lamports and sender, with retries.
-4. The signature is claimed once in `used_payments`; replaying a public transaction cannot activate another account.
-5. Only then is the subscription activated.
+1. An authenticated wallet calls `POST /subscription/intent`.
+2. The API quotes the current SOL price, creates a unique 32-byte reference and a memo `lm:<intentId>`, and stores a pending intent with a 30-minute expiry.
+3. The browser builds one SOL transfer containing the exact quote, the reference as a read-only account, and the memo; the wallet signs and submits it.
+4. The API independently verifies the **finalized** transaction with JSON-RPC `getTransaction`: success, recipient balance delta, minimum lamports, sender, reference, memo and block time. It polls briefly for finality.
+5. The signature is claimed once in `used_payments` and the intent is claimed atomically; replaying a public transaction cannot activate another account or another intent.
+6. Only then is the subscription activated for 30 days.
 
-Pricing uses the live SOL price at verification (CoinGecko, 3.5s timeout, configured fallback) with a 3% tolerance for movement between quote and confirmation.
+A quote fixes the lamport amount for its validity window. Confirmation is accepted for 10 minutes after expiry so a transaction that landed just before expiry is not lost.
 
 **Limitations:** no automatic on-chain recurring billing yet (Solana Subscriptions program is roadmap); renewal requires a new verified payment. On-chain transfers are final; refunds are a policy-level manual operation.
 
@@ -130,7 +134,7 @@ The web app can run with no backend. In that mode it is a **local** product, not
 
 - Wallet ownership is proven locally by verifying an ed25519 signature, but there is no server session.
 - The Google ID token is decoded in the browser for the local profile; its signature is **not** verified client-side. Server mode verifies it with Google.
-- After a wallet transfer, the static demo activates the local subscription itself. This demonstrates the flow; it does not enforce payment. The API verifies the transaction on-chain and claims the signature before activating anything.
+- After a wallet transfer, the static demo activates the local subscription itself. This demonstrates the flow; it does not enforce payment. The API requires a server-issued intent, verifies the finalized transaction and claims both the intent and signature before activating anything.
 
 Do not treat local IndexedDB state as an authorization boundary. Any security-relevant multi-user behavior must go through the API.
 

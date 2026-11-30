@@ -2,6 +2,7 @@ import {
   Activity as ActivityIcon,
   BookOpen,
   Brain,
+  Cloud,
   CreditCard,
   FileText,
   FolderKanban,
@@ -29,6 +30,7 @@ import { VaultView } from './views/VaultView';
 import { MaintenanceView } from './views/MaintenanceView';
 import { SettingsView } from './views/SettingsView';
 import { SubscriptionView } from './views/SubscriptionView';
+import { CloudView } from './views/CloudView';
 import { ActivityView } from './views/ActivityView';
 import { GuideView } from './views/GuideView';
 import { WhitepaperView } from './views/WhitepaperView';
@@ -49,6 +51,7 @@ const NAV: NavDef[] = [
   { view: 'vault', icon: Lock, title: 'nav.vault', sub: 'vault.sub' },
   { view: 'maintenance', icon: Wrench, title: 'nav.maintenance', sub: 'maintenance.sub' },
   { view: 'subscription', icon: CreditCard, title: 'nav.subscription', sub: 'sub.sub' },
+  { view: 'cloud', icon: Cloud, title: 'nav.cloud', sub: 'cloud.sub' },
   { view: 'guide', icon: BookOpen, title: 'nav.guide', sub: 'guide.sub' },
   { view: 'whitepaper', icon: FileText, title: 'nav.whitepaper', sub: 'whitepaper.sub' },
   { view: 'settings', icon: SettingsIcon, title: 'nav.settings', sub: 'settings.sub' },
@@ -145,6 +148,7 @@ function Dashboard() {
           {view === 'vault' && <VaultView />}
           {view === 'maintenance' && <MaintenanceView />}
           {view === 'subscription' && <SubscriptionView />}
+          {view === 'cloud' && <CloudView />}
           {view === 'guide' && <GuideView />}
           {view === 'whitepaper' && <WhitepaperView />}
           {view === 'settings' && <SettingsView />}

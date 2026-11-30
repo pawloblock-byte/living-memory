@@ -50,7 +50,7 @@ Every memory lives on **two axes** plus a lifecycle:
 - **Agent activity dashboard** — a complete, searchable audit trail of retained memories, project changes, sessions, maintenance passes, conversations and account events.
 - **Guided onboarding** — an in-app user guide covering identity, wallets, models, memory, projects, sessions, vault, maintenance, payments, backups and troubleshooting.
 - **Whitepaper** — a public explanation of the memory model, architecture, security boundaries and payment flow, with no secret material.
-- **Solana payments** — 7-day trial, then $19/month, paid on **mainnet-beta** and verified on-chain by the server before activation. The treasury address is never rendered in the UI.
+- **Solana payments** — 7-day trial, then $19/month in server mode. Server-issued payment intents bind the exact amount, reference, memo and sender; the API verifies the finalized transaction before activation. The GitHub Pages build stays a local demo until `VITE_API_URL` is set. The treasury address is never rendered in the UI.
 
 ## Quick start (web)
 
@@ -137,14 +137,14 @@ Tools: `living_memory_retain`, `living_memory_recall`, `living_memory_reflect`, 
 
 ```bash
 cp .env.example .env
-# set JWT_SECRET, MASTER_KEY, TREASURY_ADDRESS, and optional DATABASE_URL
+# set JWT_SECRET, MASTER_KEY, TREASURY_ADDRESS, POSTGRES_PASSWORD and VITE_API_URL
 docker compose up --build
 ```
 
 - Web: http://localhost:8080
 - API: http://localhost:8787
 
-The compose file runs the API with a persistent volume (`lm-data`) and the web app behind nginx. To use PostgreSQL, uncomment the `db` service and set `DATABASE_URL`. See [ARCHITECTURE.md](ARCHITECTURE.md) and [SECURITY.md](SECURITY.md).
+The compose file runs PostgreSQL by default, the API against it, and the web app behind nginx. Change `POSTGRES_PASSWORD` before exposing the stack; set `DATABASE_URL` to use an external database. On a single node without a managed Postgres, set `PGLITE_PATH=./data/pglite` to run the same PostgreSQL schema through embedded PGlite (one API process only). See [ARCHITECTURE.md](ARCHITECTURE.md) and [SECURITY.md](SECURITY.md).
 
 ## Payments — honest version
 
@@ -171,7 +171,7 @@ Security is layered, and the limits are stated instead of hidden.
 - Helmet security headers, per-route rate limits (auth/payment), 1 MB body limit and request timeouts.
 - Single-use nonces with an atomic claim, ed25519 signature verification, HMAC JWTs, and production startup refuses to run without `JWT_SECRET` and `MASTER_KEY`.
 - Explicit CORS allowlist in production (`CORS_ORIGINS`); ownership checks on every agent route.
-- Payments are verified on-chain, priced at the live SOL rate with tolerance, and each signature can activate only one account.
+- Payments use server-issued intents: a unique reference and memo bind one finalized transaction to one account, one amount and one 30-day period. The API rejects replays, underpayment, wrong senders, expired quotes and reused signatures.
 - The server memory snapshot is AES-256-GCM encrypted with `MASTER_KEY` before it reaches SQLite/PostgreSQL; legacy rows migrate on load.
 
 **Honest limits — read this**
@@ -184,6 +184,7 @@ See [SECURITY.md](SECURITY.md) for the full threat model and deployment checklis
 
 ## Documentation
 
+- [Pricing and paid MVP](PRICING.md)
 - [User guide](https://pawloblock-byte.github.io/living-memory/) — open the **User guide** page in the live app.
 - [Whitepaper](WHITEPAPER.md) — product, memory model, architecture, security and payments.
 - [Architecture](ARCHITECTURE.md) — engine, API and data flow.
@@ -200,12 +201,23 @@ packages/llm-adapters    OpenAI/Anthropic/Google/local/simulated adapters
 packages/shared-types    shared domain types
 ```
 
+## Paid MVP (server mode)
+
+The paid product is the API, not the static site. To enable real subscriptions:
+
+1. Deploy `apps/api` with PostgreSQL and persistent object storage.
+2. Set `DATABASE_URL` (or `PGLITE_PATH` for a single-node embedded PostgreSQL), `MASTER_KEY`, `JWT_SECRET`, `TREASURY_ADDRESS`, `SOLANA_RPC` and `CORS_ORIGINS` on the API host.
+3. Build the web app with `VITE_API_URL=https://api.example.com`.
+4. Open **Subscription**, sign in with a Solana wallet, and approve the quoted payment. The API verifies the finalized transaction, then activates 30 days.
+
+Without `VITE_API_URL` the web app runs in local demo mode and says so on the Subscription page. It never pretends a device-local activation is a server payment.
+
 ## Development
 
 ```bash
 npm run typecheck
-npm test             # memory engine + encrypted persistence + API + local auth
-npm run test:solana  # payment gate
+npm test             # memory engine + encrypted persistence + API + payment intents + local auth
+npm run test:solana  # access states + on-chain payment verification
 npm run build
 npm run security:check  # DOM sinks, cleartext URLs, production CSP
 ```

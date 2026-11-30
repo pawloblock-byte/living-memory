@@ -29,6 +29,8 @@ jobs:
         env:
           # Optional: add this repository secret to enable Google sign-in.
           VITE_GOOGLE_CLIENT_ID: ${{ secrets.VITE_GOOGLE_CLIENT_ID }}
+          # Optional repository variable; set it to the API origin to enable paid billing.
+          VITE_API_URL: ${{ vars.VITE_API_URL }}
           VITE_BUILD_ID: ${{ github.sha }}
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3

@@ -25,7 +25,7 @@ Living Memory is a local-first memory engine and user-facing workspace that prov
 - a Solana-native payment gate for the Pro workspace;
 - portable export and import of the entire mind.
 
-The default build runs entirely in the browser. No backend, account password or hosted service is required. The optional API adds accounts and encrypted server snapshots for multi-device or team deployments.
+The default build runs entirely in the browser. No backend, account password or hosted service is required. The optional API adds accounts, encrypted server snapshots, provider-backed embeddings, and team RBAC with audit history for multi-device or team deployments.
 
 ---
 
@@ -95,7 +95,7 @@ A narrow adapter interface normalizes chat requests across providers. The memory
 
 ### 4.4 Solana gate
 
-The access layer evaluates a trial, active period, grace period or locked state. A wallet payment is verified on-chain for recipient, amount, sender and single-use signature before access is activated. In server mode the treasury address stays on the server; the browser receives only the payment instruction. Service treasury values are configuration, not public product content.
+The access layer evaluates a trial, active period, grace period or locked state. In server mode the API issues a payment intent with a unique reference and memo, then verifies the finalized transaction for recipient, amount, sender, reference, memo and single-use signature before access is activated. Service treasury values are configuration, not public product content.
 
 ---
 
@@ -207,7 +207,7 @@ The optional API uses HMAC JWTs, strict CORS, rate limits, secure headers, encry
 
 ### 9.4 Payments
 
-On-chain verification checks recipient, amount, sender and a single-use signature. Replay attempts are rejected. The treasury address is not exposed by the UI. In server mode it remains server-side configuration.
+The API issues a short-lived payment intent containing a unique reference, memo, recipient and exact lamport quote. On-chain verification checks finality, recipient balance delta, amount, sender, reference, memo and a single-use signature. Replay and underpayment attempts are rejected. The treasury address is not displayed by the UI.
 
 ### 9.5 Threat model summary
 
@@ -247,7 +247,7 @@ The access evaluator returns one of four states:
 - `grace`
 - `locked`
 
-A payment is accepted only after the transaction is confirmed and verified against the expected recipient, minimum amount and sender. Each signature is recorded once to prevent replay across accounts. The UI never renders the service treasury address.
+A payment is accepted only after the API verifies the finalized transaction against the intent's recipient, exact minimum amount, sender, reference, memo and expiry window. The signature and intent are each claimed once to prevent replay. The UI never renders the service treasury address.
 
 Full on-chain recurring billing via Solana Subscriptions is documented as a future path. The current flow is an explicit renewal transfer approved by the wallet each period.
 

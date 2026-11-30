@@ -112,6 +112,10 @@ export class LivingMemoryEngine {
     return { ...this.config };
   }
 
+  setEmbedder(embedder?: Embedder): void {
+    this.embedder = embedder;
+  }
+
   setConfig(patch: Partial<MaintenanceConfig>): MaintenanceConfig {
     this.config = { ...this.config, ...patch };
     return this.getConfig();
@@ -838,6 +842,73 @@ export class LivingMemoryEngine {
 
   exportState(): string {
     return JSON.stringify({ exportedAt: this.now(), state: this.state }, null, 2);
+  }
+
+  /** Export all agents and records owned by one user (safe for cloud sync). */
+  exportUser(userId: string): string {
+    const agentIds = new Set(this.state.agents.filter((a) => a.userId === userId).map((a) => a.id));
+    const state: EngineState = {
+      memories: this.state.memories.filter((m) => agentIds.has(m.agentId)),
+      links: this.state.links.filter((l) => agentIds.has(l.agentId)),
+      projects: this.state.projects.filter((p) => agentIds.has(p.agentId)),
+      sessions: this.state.sessions.filter((s) => agentIds.has(s.agentId)),
+      logs: this.state.logs.filter((l) => agentIds.has(l.agentId)),
+      agents: this.state.agents.filter((a) => agentIds.has(a.id)),
+      meta: this.state.meta,
+    };
+    return JSON.stringify({ exportedAt: this.now(), userId, state }, null, 2);
+  }
+
+  /** Replace one user's slice without touching other local profiles. */
+  async importUserState(json: string, userId: string): Promise<void> {
+    const parsed = JSON.parse(json) as unknown;
+    const candidate =
+      parsed && typeof parsed === 'object' && 'state' in parsed
+        ? (parsed as { state?: unknown }).state
+        : parsed;
+    const incoming = sanitizeEngineState(candidate);
+    const incomingAgents = incoming.agents.filter((a) => a.userId === userId);
+    const incomingIds = new Set(incomingAgents.map((a) => a.id));
+    const existingIds = new Set(this.state.agents.filter((a) => a.userId === userId).map((a) => a.id));
+
+    this.state.agents = [
+      ...this.state.agents.filter((a) => a.userId !== userId),
+      ...incomingAgents,
+    ];
+    this.state.memories = [
+      ...this.state.memories.filter((m) => !existingIds.has(m.agentId)),
+      ...incoming.memories.filter((m) => incomingIds.has(m.agentId)),
+    ];
+    this.state.links = [
+      ...this.state.links.filter((l) => !existingIds.has(l.agentId)),
+      ...incoming.links.filter((l) => incomingIds.has(l.agentId)),
+    ];
+    this.state.projects = [
+      ...this.state.projects.filter((p) => !existingIds.has(p.agentId)),
+      ...incoming.projects.filter((p) => incomingIds.has(p.agentId)),
+    ];
+    this.state.sessions = [
+      ...this.state.sessions.filter((s) => !existingIds.has(s.agentId)),
+      ...incoming.sessions.filter((s) => incomingIds.has(s.agentId)),
+    ];
+    this.state.logs = [
+      ...this.state.logs.filter((l) => !existingIds.has(l.agentId)),
+      ...incoming.logs.filter((l) => incomingIds.has(l.agentId)),
+    ];
+    await this.commit();
+  }
+
+  /** Recompute embeddings for one user's memories after changing providers. */
+  async reembedUser(userId: string): Promise<number> {
+    const agentIds = new Set(this.state.agents.filter((a) => a.userId === userId).map((a) => a.id));
+    let changed = 0;
+    for (const memory of this.state.memories) {
+      if (!agentIds.has(memory.agentId)) continue;
+      memory.embedding = await this.doEmbed(memory.content);
+      changed++;
+    }
+    if (changed) await this.commit();
+    return changed;
   }
 
   /** Export only one agent's memory (safe for API clients). */

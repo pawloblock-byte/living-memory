@@ -31,7 +31,7 @@ The core. Pure TypeScript, no I/O except an injectable `Persistence` and optiona
 
 **Retain pipeline**
 1. Normalize content, tags and subject.
-2. Compute a deterministic 1536-dim hashed embedding (or use an injected embedder).
+2. Compute a deterministic 1536-dim hashed embedding, or use the configured OpenAI/Gemini/Ollama embedder injected by the API.
 3. **Dedup**: compare against active semantic candidates using cosine ≥ `dedupCosine` (0.94) and token Jaccard ≥ `dedupJaccard` (0.7). Near-identical → merge (longer content wins, importance/confidence raised).
 4. **Supersede**: detect contradictions only with a shared subject/tag or explicit change cue. Link old → new, keep history (`supersededBy`), never delete.
 5. Link related memories (`related`, `contradicts`, `supersedes`, `derived_from`, `supports`).
@@ -102,11 +102,11 @@ Fastify + `@fastify/cors`. Two interchangeable drivers behind one interface:
 - **SQLite** via `node:sqlite` (`DatabaseSync`), WAL mode, default `./data/living-memory.sqlite`.
 - **PostgreSQL** via `pg` `Pool` when `DATABASE_URL` is set. `?` placeholders are rewritten to `$n`.
 
-Tables: `memory_state` (portable JSON snapshot, AES-256-GCM sealed with `MASTER_KEY` at rest), `app_users` (wallet/google identity, encrypted LLM key), `subscriptions` (JSON per user), `nonces` (single-use, 10-minute TTL, cleaned up on use), `used_payments` (one row per on-chain signature, prevents replay across accounts).
+Tables: `memory_state` (portable JSON snapshot, AES-256-GCM sealed with `MASTER_KEY` at rest), `app_users` (wallet/google identity, encrypted LLM key), `subscriptions` (JSON per user), `nonces` (single-use, 10-minute TTL, cleaned up on use), `used_payments` (one row per on-chain signature, prevents replay across accounts), `payment_intents` (server quote, reference, memo, amount, expiry and atomic single-use claim).
 
 Auth: single-use nonce claimed atomically (`UPDATE … WHERE used = 0`) + ed25519 signature verification (tweetnacl/bs58) or Google `tokeninfo`; HMAC-SHA256 JWT with constant-time comparison; bearer on every protected route. Every agent route checks `agent.userId === user.id` before touching memory.
 
-Hardening: Helmet headers, 300 req/min global + 10 req/min on auth/payment routes, 1 MB body limit, 30s timeout, explicit CORS allowlist in production, generic 500 messages, and `used_payments` replay protection. `security:check` plus `npm audit` run in CI.
+Hardening: Helmet headers, 300 req/min global + 10 req/min on auth/intent routes, 1 MB body limit, 30s timeout, explicit CORS allowlist in production, generic 500 messages, and `used_payments` + `payment_intents` replay protection. `security:check` plus `npm audit` run in CI.
 
 Secrets at rest: LLM API keys are AES-256-GCM encrypted with a key derived from `MASTER_KEY` (`v1:iv:tag:ciphertext`, base64url). Missing `MASTER_KEY` falls back to a development key and logs a warning — never do that in production.
 
@@ -138,3 +138,8 @@ user message
 - `packages/memory-engine/test/encrypted-store.test.ts` — encrypted snapshot at rest, legacy migration, refusal without a decryptor (fake-indexeddb).
 - `packages/solana-gate/test/gate.test.ts` — trial, access state ordering, activation, price conversion, payment verification paths.
 - `tsc` project check covers packages + API; Vite build covers the SPA.
+
+
+## Cloud sync, RBAC and embeddings (server)
+
+The API adds `user_snapshots`, `teams`, `team_members`, `agent_shares` and `audit_log`. Snapshot creation is Pro-gated; restore and export of your own data stay free. `requireAgent` resolves an owner or team-shared role on every agent route; viewers are read-only, including MCP write tools. Team owners cannot be removed, admin changes are owner-only, and member/share changes write an audit event. The optional embedder is selected at startup from `EMBEDDING_PROVIDER`; reindexing one user rewrites only that user's vectors.

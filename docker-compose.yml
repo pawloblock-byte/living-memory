@@ -8,17 +8,47 @@ services:
     environment:
       PORT: 8787
       DATA_DIR: /data
+      # Postgres is the default in Compose. Set DATABASE_URL to override.
+      DATABASE_URL: ${DATABASE_URL:-postgres://living:living@db:5432/living_memory}
       SOLANA_RPC: ${SOLANA_RPC:-https://api.mainnet-beta.solana.com}
       TREASURY_ADDRESS: ${TREASURY_ADDRESS:-}
       MASTER_KEY: ${MASTER_KEY:-}
       JWT_SECRET: ${JWT_SECRET:-}
       GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      PLAN_PRICE_USD: ${PLAN_PRICE_USD:-19}
+      TEAM_PRICE_USD: ${TEAM_PRICE_USD:-29}
+      PAYMENT_INTENT_TTL_MS: ${PAYMENT_INTENT_TTL_MS:-1800000}
+      PAYMENT_CONFIRM_GRACE_MS: ${PAYMENT_CONFIRM_GRACE_MS:-600000}
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-hash}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-}
+      EMBEDDING_DIM: ${EMBEDDING_DIM:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8080}
       TRUST_PROXY: ${TRUST_PROXY:-0}
     ports:
       - "8787:8787"
     volumes:
       - lm-data:/data
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-living}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-living}
+      POSTGRES_DB: ${POSTGRES_DB:-living_memory}
+    volumes:
+      - lm-pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-living} -d ${POSTGRES_DB:-living_memory}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
     restart: unless-stopped
 
   web:
@@ -26,7 +56,7 @@ services:
       context: .
       dockerfile: apps/web/Dockerfile
       args:
-        VITE_API_URL: ${VITE_API_URL:-}
+        VITE_API_URL: ${VITE_API_URL:-http://localhost:8787}
         VITE_SOLANA_RPC: ${VITE_SOLANA_RPC:-https://api.mainnet-beta.solana.com}
         VITE_TREASURY_ADDRESS: ${VITE_TREASURY_ADDRESS:-}
         VITE_SOL_USD_FALLBACK: ${VITE_SOL_USD_FALLBACK:-180}
@@ -37,18 +67,6 @@ services:
       - api
     restart: unless-stopped
 
-  # Optional PostgreSQL backend. Uncomment and set in .env:
-  #   DATABASE_URL=postgres://living:living@db:5432/living_memory
-  # db:
-  #   image: postgres:17-alpine
-  #   environment:
-  #     POSTGRES_USER: living
-  #     POSTGRES_PASSWORD: change-me
-  #     POSTGRES_DB: living_memory
-  #   volumes:
-  #     - lm-pg:/var/lib/postgresql/data
-  #   restart: unless-stopped
-
 volumes:
   lm-data:
-  # lm-pg:
+  lm-pg:
