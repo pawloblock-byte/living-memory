@@ -4,6 +4,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { Persistence } from '@living-memory/memory-engine';
 import type { EngineState } from '@living-memory/shared-types';
+import { decryptSecret, encryptSecret } from './security.js';
 
 export interface Driver {
   kind: 'sqlite' | 'postgres';
@@ -108,8 +109,13 @@ export class DbStateStore implements Persistence {
   async load(): Promise<EngineState | undefined> {
     const rows = await this.db.all<{ state: string }>('SELECT state FROM memory_state WHERE id = ?', [this.id]);
     if (!rows[0]) return undefined;
+    const raw = rows[0].state;
     try {
-      return JSON.parse(rows[0].state) as EngineState;
+      if (raw.startsWith('lmenc:')) return JSON.parse(decryptSecret(raw.slice(6))) as EngineState;
+      // Legacy plaintext snapshot: migrate it to an encrypted envelope.
+      const state = JSON.parse(raw) as EngineState;
+      await this.save(state);
+      return state;
     } catch {
       return undefined;
     }
@@ -118,7 +124,7 @@ export class DbStateStore implements Persistence {
   async save(state: EngineState): Promise<void> {
     await this.db.run(
       'INSERT INTO memory_state (id, state, updated_at) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET state = excluded.state, updated_at = excluded.updated_at',
-      [this.id, JSON.stringify(state), Date.now()],
+      [this.id, 'lmenc:' + encryptSecret(JSON.stringify(state)), Date.now()],
     );
   }
 }

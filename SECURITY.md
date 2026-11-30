@@ -72,7 +72,9 @@ frame-src https://accounts.google.com; worker-src 'self' blob:; manifest-src 'se
 ### Server
 - LLM keys are encrypted at rest with AES-256-GCM: `v1:iv:tag:ciphertext` (base64url), key derived from `MASTER_KEY` (32-byte base64, otherwise SHA-256 of the string).
 - `GET /me` never returns the encrypted key; only `hasLlmKey`.
-- The memory snapshot and subscriptions are stored in SQLite/PostgreSQL and protected by filesystem and database access controls. They are **not** encrypted at the application layer by default. Use disk encryption, a private volume, database TLS and, if your threat model requires it, a KMS-wrapped disk or column encryption.
+- The memory snapshot is encrypted at the application layer with AES-256-GCM before it is written to SQLite/PostgreSQL (`lmenc:` prefix, key derived from `MASTER_KEY`); legacy plaintext snapshots migrate on load. A stolen database file therefore does not expose memories without the environment secret.
+- Subscriptions and identity rows are not secret-bearing, but still rely on database access controls. Use disk encryption, a private volume and database TLS for defence in depth.
+- Rotating `MASTER_KEY` invalidates existing server snapshots. Re-encrypt with the old key first, or export and re-import the mind after rotation.
 - In production the API refuses to start without `JWT_SECRET` and `MASTER_KEY`.
 
 Generate secrets:
@@ -148,5 +150,5 @@ Do not treat local IndexedDB state as an authorization boundary. Any security-re
 
 - Protecting against a compromised browser, OS, wallet or extension.
 - Hiding the treasury address from someone inspecting network traffic or the bundle — it is a public on-chain destination; only the UI is clean.
-- Encrypting the server-side JSON memory snapshot at the application layer by default (use disk/volume encryption or a KMS).
+- Protecting server memory from someone who holds both the database and the running environment (`MASTER_KEY`). Separation of secrets and a KMS are deployment choices.
 - Proving page integrity to the user; that requires native code, signed clients or hardware attestation, which a web app cannot provide.

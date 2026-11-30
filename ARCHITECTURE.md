@@ -101,7 +101,7 @@ Fastify + `@fastify/cors`. Two interchangeable drivers behind one interface:
 - **SQLite** via `node:sqlite` (`DatabaseSync`), WAL mode, default `./data/living-memory.sqlite`.
 - **PostgreSQL** via `pg` `Pool` when `DATABASE_URL` is set. `?` placeholders are rewritten to `$n`.
 
-Tables: `memory_state` (portable JSON snapshot keyed by id), `app_users` (wallet/google identity, encrypted LLM key), `subscriptions` (JSON per user), `nonces` (single-use, 10-minute TTL, cleaned up on use), `used_payments` (one row per on-chain signature, prevents replay across accounts).
+Tables: `memory_state` (portable JSON snapshot, AES-256-GCM sealed with `MASTER_KEY` at rest), `app_users` (wallet/google identity, encrypted LLM key), `subscriptions` (JSON per user), `nonces` (single-use, 10-minute TTL, cleaned up on use), `used_payments` (one row per on-chain signature, prevents replay across accounts).
 
 Auth: single-use nonce claimed atomically (`UPDATE … WHERE used = 0`) + ed25519 signature verification (tweetnacl/bs58) or Google `tokeninfo`; HMAC-SHA256 JWT with constant-time comparison; bearer on every protected route. Every agent route checks `agent.userId === user.id` before touching memory.
 

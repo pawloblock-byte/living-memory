@@ -15,7 +15,7 @@
     "build": "npm --workspace @living-memory/web run build",
     "build:pages": "GITHUB_PAGES=1 npm --workspace @living-memory/web run build",
     "preview": "npm --workspace @living-memory/web run preview",
-    "test": "tsx packages/memory-engine/test/engine.test.ts && tsx packages/memory-engine/test/encrypted-store.test.ts",
+    "test": "tsx packages/memory-engine/test/engine.test.ts && tsx packages/memory-engine/test/encrypted-store.test.ts && tsx apps/api/test/db.test.ts",
     "test:solana": "tsx packages/solana-gate/test/gate.test.ts",
     "typecheck": "tsc --noEmit -p tsconfig.check.json",
     "security:check": "node scripts/security-check.mjs"

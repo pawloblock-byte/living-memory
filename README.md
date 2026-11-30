@@ -159,6 +159,7 @@ Security is layered, and the limits are stated instead of hidden.
 - Single-use nonces with an atomic claim, ed25519 signature verification, HMAC JWTs, and production startup refuses to run without `JWT_SECRET` and `MASTER_KEY`.
 - Explicit CORS allowlist in production (`CORS_ORIGINS`); ownership checks on every agent route.
 - Payments are verified on-chain, priced at the live SOL rate with tolerance, and each signature can activate only one account.
+- The server memory snapshot is AES-256-GCM encrypted with `MASTER_KEY` before it reaches SQLite/PostgreSQL; legacy rows migrate on load.
 
 **Honest limits — read this**
 - No browser app can fully protect against **active XSS** or a **malicious extension** running in the same origin. A non-extractable key cannot be exported, but injected code can call the app's own decrypt functions while the page is open. Encryption protects data at rest (stolen disk/backup, casual inspection), not a compromised live session.
