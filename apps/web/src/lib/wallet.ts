@@ -1,0 +1,219 @@
+import nacl from 'tweetnacl';
+import bs58 from 'bs58';
+import { Connection, PublicKey, SystemProgram, Transaction } from '@solana/web3.js';
+import { APP } from './config';
+import { usdToLamports } from '@living-memory/solana-gate';
+
+interface SolanaProvider {
+  isPhantom?: boolean;
+  isSolflare?: boolean;
+  publicKey?: { toString(): string; toBytes(): Uint8Array } | null;
+  connect(opts?: { onlyIfTrusted?: boolean }): Promise<{ publicKey: { toString(): string } }>;
+  disconnect?(): Promise<void>;
+  signMessage?(message: Uint8Array, display?: 'utf8' | 'hex'): Promise<{ signature: Uint8Array } | Uint8Array>;
+  signAndSendTransaction?(tx: Transaction): Promise<{ signature: string } | string>;
+  signTransaction?(tx: Transaction): Promise<Transaction>;
+}
+
+declare global {
+  interface Window {
+    solana?: SolanaProvider;
+    phantom?: { solana?: SolanaProvider };
+    solflare?: SolanaProvider;
+    google?: any;
+  }
+}
+
+export function getWalletProvider(): SolanaProvider | undefined {
+  if (typeof window === 'undefined') return undefined;
+  return window.phantom?.solana ?? window.solflare ?? window.solana;
+}
+
+export function hasWallet(): boolean {
+  return !!getWalletProvider();
+}
+
+export function solanaInstallLinks() {
+  return {
+    phantom: 'https://phantom.app/',
+    solflare: 'https://solflare.com/',
+  };
+}
+
+function signatureBytes(res: { signature: Uint8Array } | Uint8Array): Uint8Array {
+  return res instanceof Uint8Array ? res : res.signature;
+}
+
+export interface WalletSession {
+  address: string;
+  signature: string;
+  verified: boolean;
+  provider: 'phantom' | 'solflare' | 'solana';
+}
+
+/**
+ * Connect a Solana wallet and prove ownership by signing a nonce.
+ * The signature is verified locally with ed25519 (tweetnacl); in server mode the
+ * exact same nonce is verified again by the API before a JWT is issued.
+ */
+export async function connectWallet(nonce: string): Promise<WalletSession> {
+  const provider = getWalletProvider();
+  if (!provider) throw new Error('NO_WALLET');
+  const conn = await provider.connect();
+  const address = conn.publicKey.toString();
+  if (!provider.signMessage) throw new Error('WALLET_CANNOT_SIGN');
+  const message = new TextEncoder().encode(nonce);
+  const signed = await provider.signMessage(message, 'utf8');
+  const sig = signatureBytes(signed);
+  const verified = nacl.sign.detached.verify(message, sig, bs58.decode(address));
+  return {
+    address,
+    signature: bs58.encode(sig),
+    verified,
+    provider: provider.isPhantom ? 'phantom' : provider.isSolflare ? 'solflare' : 'solana',
+  };
+}
+
+export async function disconnectWallet(): Promise<void> {
+  try {
+    await getWalletProvider()?.disconnect?.();
+  } catch {
+    /* ignore */
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Google Sign-In (Google Identity Services)                           */
+/* ------------------------------------------------------------------ */
+
+function loadGis(): Promise<void> {
+  if (window.google?.accounts?.id) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const existing = document.querySelector<HTMLScriptElement>('script[data-gis]');
+    if (existing) {
+      existing.addEventListener('load', () => resolve());
+      existing.addEventListener('error', () => reject(new Error('GIS load failed')));
+      return;
+    }
+    const s = document.createElement('script');
+    s.src = 'https://accounts.google.com/gsi/client';
+    s.async = true;
+    s.defer = true;
+    s.dataset.gis = '1';
+    s.onload = () => resolve();
+    s.onerror = () => reject(new Error('GIS load failed'));
+    document.head.appendChild(s);
+  });
+}
+
+export interface GoogleProfile {
+  sub: string;
+  email?: string;
+  name?: string;
+  picture?: string;
+}
+
+export async function signInWithGoogle(clientId: string): Promise<GoogleProfile> {
+  if (!clientId) throw new Error('NO_GOOGLE_CLIENT_ID');
+  await loadGis();
+  const credential = await new Promise<string>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('GOOGLE_TIMEOUT')), 90_000);
+    window.google.accounts.id.initialize({
+      client_id: clientId,
+      callback: (res: { credential: string }) => {
+        clearTimeout(timer);
+        resolve(res.credential);
+      },
+      auto_select: false,
+      cancel_on_tap_outside: true,
+    });
+    window.google.accounts.id.prompt((notification: any) => {
+      if (notification?.isNotDisplayed?.() || notification?.isSkippedMoment?.()) {
+        clearTimeout(timer);
+        reject(new Error('GOOGLE_DISMISSED'));
+      }
+    });
+    window.google.accounts.id.renderButton(document.createElement('div'), {});
+  });
+  const payload = JSON.parse(decodeJwtPayload(credential));
+  return { sub: payload.sub, email: payload.email, name: payload.name, picture: payload.picture };
+}
+
+function decodeJwtPayload(token: string): string {
+  const part = token.split('.')[1] ?? '';
+  const b64 = part.replace(/-/g, '+').replace(/_/g, '/');
+  const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+  return decodeURIComponent(
+    Array.from(atob(padded))
+      .map((c) => '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2))
+      .join(''),
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Payments                                                            */
+/* ------------------------------------------------------------------ */
+
+export async function getSolUsdPrice(): Promise<number> {
+  try {
+    const res = await fetch(
+      'https://api.coingecko.com/api/v3/simple/price?ids=solana&vs_currencies=usd',
+      { headers: { accept: 'application/json' } },
+    );
+    if (res.ok) {
+      const json = await res.json();
+      const p = json?.solana?.usd;
+      if (typeof p === 'number' && p > 0) return p;
+    }
+  } catch {
+    /* offline fallback */
+  }
+  return APP.solUsdFallback;
+}
+
+export interface PaymentResult {
+  signature: string;
+  solUsd: number;
+  lamports: number;
+  usd: number;
+}
+
+/**
+ * Builds a SOL transfer to the service treasury, asks the user's wallet to
+ * approve it, and returns the transaction signature for verification.
+ * The treasury address is never displayed in the interface.
+ */
+export async function paySubscription(usd: number): Promise<PaymentResult> {
+  const provider = getWalletProvider();
+  if (!provider) throw new Error('NO_WALLET');
+  let address = provider.publicKey?.toString();
+  if (!address) {
+    const conn = await provider.connect();
+    address = conn.publicKey.toString();
+  }
+  const solUsd = await getSolUsdPrice();
+  const lamports = usdToLamports(usd, solUsd);
+  const connection = new Connection(APP.rpcUrl, 'confirmed');
+  const from = new PublicKey(address);
+  const to = new PublicKey(APP.treasury);
+  const tx = new Transaction().add(SystemProgram.transfer({ fromPubkey: from, toPubkey: to, lamports }));
+  const { blockhash } = await connection.getLatestBlockhash('confirmed');
+  tx.recentBlockhash = blockhash;
+  tx.feePayer = from;
+  let signature: string;
+  if (provider.signAndSendTransaction) {
+    const res = await provider.signAndSendTransaction(tx);
+    signature = typeof res === 'string' ? res : res.signature;
+  } else if (provider.signTransaction) {
+    const signed = await provider.signTransaction(tx);
+    signature = await connection.sendRawTransaction(signed.serialize(), { skipPreflight: false });
+  } else {
+    throw new Error('WALLET_CANNOT_SIGN_TX');
+  }
+  await connection.confirmTransaction(signature, 'confirmed').catch(() => undefined);
+  return { signature, solUsd, lamports, usd };
+}
+
+export function explorerTx(sig: string): string {
+  return `${APP.explorer}/tx/${sig}?cluster=mainnet-beta`;
+}

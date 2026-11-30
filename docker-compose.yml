@@ -1,0 +1,52 @@
+name: living-memory
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    environment:
+      PORT: 8787
+      DATA_DIR: /data
+      SOLANA_RPC: ${SOLANA_RPC:-https://api.mainnet-beta.solana.com}
+      TREASURY_ADDRESS: ${TREASURY_ADDRESS:-}
+      MASTER_KEY: ${MASTER_KEY:-}
+      JWT_SECRET: ${JWT_SECRET:-}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+    ports:
+      - "8787:8787"
+    volumes:
+      - lm-data:/data
+    restart: unless-stopped
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+      args:
+        VITE_API_URL: ${VITE_API_URL:-}
+        VITE_SOLANA_RPC: ${VITE_SOLANA_RPC:-https://api.mainnet-beta.solana.com}
+        VITE_TREASURY_ADDRESS: ${VITE_TREASURY_ADDRESS:-}
+        VITE_SOL_USD_FALLBACK: ${VITE_SOL_USD_FALLBACK:-180}
+        VITE_GOOGLE_CLIENT_ID: ${VITE_GOOGLE_CLIENT_ID:-}
+    ports:
+      - "8080:80"
+    depends_on:
+      - api
+    restart: unless-stopped
+
+  # Optional PostgreSQL backend. Uncomment and set in .env:
+  #   DATABASE_URL=postgres://living:living@db:5432/living_memory
+  # db:
+  #   image: postgres:17-alpine
+  #   environment:
+  #     POSTGRES_USER: living
+  #     POSTGRES_PASSWORD: change-me
+  #     POSTGRES_DB: living_memory
+  #   volumes:
+  #     - lm-pg:/var/lib/postgresql/data
+  #   restart: unless-stopped
+
+volumes:
+  lm-data:
+  # lm-pg:

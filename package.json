@@ -1,0 +1,29 @@
+{
+  "name": "living-memory",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A living memory and mind layer for autonomous AI agents. Durable, self-curating, local-first, Solana-native.",
+  "license": "MIT",
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "npm --workspace @living-memory/web run dev",
+    "dev:api": "npm --workspace @living-memory/api run dev",
+    "build": "npm --workspace @living-memory/web run build",
+    "build:pages": "GITHUB_PAGES=1 npm --workspace @living-memory/web run build",
+    "preview": "npm --workspace @living-memory/web run preview",
+    "test": "tsx packages/memory-engine/test/engine.test.ts",
+    "test:solana": "tsx packages/solana-gate/test/gate.test.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.check.json"
+  },
+  "devDependencies": {
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.3"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

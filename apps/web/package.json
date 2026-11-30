@@ -1,0 +1,32 @@
+{
+  "name": "@living-memory/web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -p tsconfig.json --noEmit && vite build",
+    "preview": "vite preview --host 0.0.0.0"
+  },
+  "dependencies": {
+    "@living-memory/memory-engine": "0.1.0",
+    "@living-memory/shared-types": "0.1.0",
+    "@living-memory/solana-gate": "0.1.0",
+    "@living-memory/llm-adapters": "0.1.0",
+    "@solana/web3.js": "^1.98.0",
+    "bs58": "^6.0.0",
+    "framer-motion": "^11.15.0",
+    "lucide-react": "^0.468.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "tweetnacl": "^1.0.3"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.7.3",
+    "vite": "^6.0.7",
+    "vite-plugin-node-polyfills": "^0.23.0"
+  }
+}
