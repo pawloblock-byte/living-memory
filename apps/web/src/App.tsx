@@ -1,8 +1,10 @@
 import {
+  Activity as ActivityIcon,
+  BookOpen,
   Brain,
   CreditCard,
+  FileText,
   FolderKanban,
-  Languages,
   LayoutDashboard,
   Lock,
   LogOut,
@@ -10,7 +12,7 @@ import {
   Settings as SettingsIcon,
   Wrench,
 } from 'lucide-react';
-import type { ComponentType } from 'react';
+import { useState, type ComponentType } from 'react';
 import { Entity } from './components/Entity';
 import { Logo } from './components/Logo';
 import { Toast } from './components/Toast';
@@ -27,6 +29,9 @@ import { VaultView } from './views/VaultView';
 import { MaintenanceView } from './views/MaintenanceView';
 import { SettingsView } from './views/SettingsView';
 import { SubscriptionView } from './views/SubscriptionView';
+import { ActivityView } from './views/ActivityView';
+import { GuideView } from './views/GuideView';
+import { WhitepaperView } from './views/WhitepaperView';
 
 interface NavDef {
   view: View;
@@ -37,19 +42,22 @@ interface NavDef {
 
 const NAV: NavDef[] = [
   { view: 'overview', icon: LayoutDashboard, title: 'nav.overview', sub: 'overview.sub' },
+  { view: 'activity', icon: ActivityIcon, title: 'nav.activity', sub: 'activity.sub' },
   { view: 'memory', icon: Brain, title: 'nav.memory', sub: 'memory.sub' },
   { view: 'projects', icon: FolderKanban, title: 'nav.projects', sub: 'projects.sub' },
   { view: 'sessions', icon: MessagesSquare, title: 'nav.sessions', sub: 'sessions.sub' },
   { view: 'vault', icon: Lock, title: 'nav.vault', sub: 'vault.sub' },
   { view: 'maintenance', icon: Wrench, title: 'nav.maintenance', sub: 'maintenance.sub' },
   { view: 'subscription', icon: CreditCard, title: 'nav.subscription', sub: 'sub.sub' },
+  { view: 'guide', icon: BookOpen, title: 'nav.guide', sub: 'guide.sub' },
+  { view: 'whitepaper', icon: FileText, title: 'nav.whitepaper', sub: 'whitepaper.sub' },
   { view: 'settings', icon: SettingsIcon, title: 'nav.settings', sub: 'settings.sub' },
 ];
 
-const MOBILE_NAV = NAV.filter((n) => ['overview', 'memory', 'projects', 'maintenance', 'settings'].includes(n.view));
+const MOBILE_NAV = NAV.filter((n) => ['overview', 'activity', 'memory', 'projects', 'settings'].includes(n.view));
 
 function Dashboard() {
-  const { t, lang, setLang } = useI18n();
+  const { t } = useI18n();
   const { config, access, view, setView, logout } = useApp();
   if (!config) return null;
   const current = NAV.find((n) => n.view === view) ?? NAV[0];
@@ -93,8 +101,8 @@ function Dashboard() {
             </span>
           </button>
           <div className="row-between" style={{ paddingInline: 4 }}>
-            <button className="icon-btn" onClick={() => setLang(lang === 'ar' ? 'en' : 'ar')} title={t('settings.language')}>
-              <Languages size={16} />
+            <button className="icon-btn" onClick={() => setView('guide')} title={t('nav.guide')}>
+              <BookOpen size={16} />
             </button>
             <button className="icon-btn" onClick={() => setView('settings')} title={t('nav.settings')}>
               <SettingsIcon size={16} />
@@ -122,20 +130,23 @@ function Dashboard() {
                     ? t('sub.grace')
                     : t('sub.locked')}
             </span>
-            <button className="icon-btn" onClick={() => setLang(lang === 'ar' ? 'en' : 'ar')} title={t('settings.language')}>
-              <Languages size={17} />
+            <button className="icon-btn" onClick={() => setView('guide')} title={t('nav.guide')} aria-label="Open user guide">
+              <BookOpen size={17} />
             </button>
           </div>
         </header>
 
         <div className="content">
           {view === 'overview' && <Overview />}
+          {view === 'activity' && <ActivityView />}
           {view === 'memory' && <MemoryView />}
           {view === 'projects' && <ProjectsView />}
           {view === 'sessions' && <SessionsView />}
           {view === 'vault' && <VaultView />}
           {view === 'maintenance' && <MaintenanceView />}
           {view === 'subscription' && <SubscriptionView />}
+          {view === 'guide' && <GuideView />}
+          {view === 'whitepaper' && <WhitepaperView />}
           {view === 'settings' && <SettingsView />}
         </div>
       </main>
@@ -155,9 +166,24 @@ function Dashboard() {
   );
 }
 
+type PublicDoc = 'guide' | 'whitepaper';
+
+function PublicDocument({ page, onBack }: { page: PublicDoc; onBack: () => void }) {
+  return (
+    <div className="landing doc-public">
+      <div className="landing-top">
+        <Logo />
+        <button className="btn btn-ghost btn-sm" onClick={onBack}>← Back to home</button>
+      </div>
+      {page === 'guide' ? <GuideView publicMode /> : <WhitepaperView publicMode />}
+    </div>
+  );
+}
+
 export default function App() {
   const { ready, config, pending } = useApp();
   const { t } = useI18n();
+  const [publicDoc, setPublicDoc] = useState<PublicDoc | null>(null);
 
   return (
     <>
@@ -172,7 +198,7 @@ export default function App() {
       ) : pending ? (
         <Onboarding />
       ) : !config ? (
-        <Landing />
+        publicDoc ? <PublicDocument page={publicDoc} onBack={() => setPublicDoc(null)} /> : <Landing onOpenDoc={setPublicDoc} />
       ) : (
         <Dashboard />
       )}

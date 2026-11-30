@@ -1,11 +1,12 @@
 import { useRef, useState } from 'react';
 import {
   AlertTriangle,
+  BookOpen,
   Cpu,
   Download,
+  FileText,
   Github,
   KeyRound,
-  Languages,
   LogOut,
   Save,
   ShieldCheck,
@@ -19,8 +20,8 @@ import { APP } from '../lib/config';
 import { short } from '../lib/format';
 
 export function SettingsView() {
-  const { t, lang, setLang } = useI18n();
-  const { config, saveSettings, removeApiKey, exportMemory, importMemory, resetAgent, logout, notify } = useApp();
+  const { t } = useI18n();
+  const { config, saveSettings, removeApiKey, exportMemory, importMemory, resetAgent, logout, notify, setView } = useApp();
   const [provider, setProvider] = useState<ProviderId>(config?.settings.provider ?? 'mock');
   const [model, setModel] = useState(config?.settings.model ?? '');
   const [baseUrl, setBaseUrl] = useState(config?.settings.baseUrl ?? '');
@@ -135,10 +136,13 @@ export function SettingsView() {
 
         <div className="stack">
           <div className="card">
-            <div className="card-head"><h3>{t('settings.language')}</h3><Languages size={16} className="muted" /></div>
-            <div className="segmented">
-              <button className={lang === 'en' ? 'on' : ''} onClick={() => setLang('en')}>English</button>
-              <button className={lang === 'ar' ? 'on' : ''} onClick={() => setLang('ar')}>العربية</button>
+            <div className="card-head"><h3>Help & documentation</h3><BookOpen size={16} className="muted" /></div>
+            <p className="muted tiny" style={{ marginBottom: 12 }}>
+              Step-by-step setup, troubleshooting and the full product whitepaper. The interface is English-only.
+            </p>
+            <div className="row wrap" style={{ gap: 8 }}>
+              <button className="btn btn-ghost btn-sm" onClick={() => setView('guide')}><BookOpen size={14} /> User guide</button>
+              <button className="btn btn-ghost btn-sm" onClick={() => setView('whitepaper')}><FileText size={14} /> Whitepaper</button>
             </div>
           </div>
 

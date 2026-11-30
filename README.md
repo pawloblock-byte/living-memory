@@ -1,4 +1,4 @@
-# Living Memory · الذاكرة الحية
+# Living Memory
 
 **The durable mind layer for autonomous agents.**
 A local-first memory system that lets an agent remember, reflect, and resume work across sessions — without starting from zero and without surrendering its memory to a vendor.
@@ -41,12 +41,15 @@ Every memory lives on **two axes** plus a lifecycle:
 
 ## Features
 
-- **Browser app** — React 19 + Vite, bilingual English/Arabic with full RTL, dark futuristic UI, mobile-first.
+- **Browser app** — React 19 + Vite, English-only interface, dark futuristic UI, mobile-first.
 - **Local-first** — all state in IndexedDB; export/import the whole mind as JSON.
 - **Encrypted secrets** — LLM API keys encrypted with AES-256-GCM using a non-extractable browser `CryptoKey`; file vault encrypted the same way.
 - **Bring your own model** — OpenAI, Anthropic, Google, any OpenAI-compatible local server (Ollama, LM Studio, vLLM), or the built-in simulated adapter.
 - **Server mode** — Fastify API with SQLite (default) or PostgreSQL, wallet/Google auth, per-user agents, and an MCP endpoint.
 - **MCP** — expose memory to Claude Code / any MCP client over JSON-RPC (`initialize`, `tools/list`, `tools/call`).
+- **Agent activity dashboard** — a complete, searchable audit trail of retained memories, project changes, sessions, maintenance passes, conversations and account events.
+- **Guided onboarding** — an in-app user guide covering identity, wallets, models, memory, projects, sessions, vault, maintenance, payments, backups and troubleshooting.
+- **Whitepaper** — a public explanation of the memory model, architecture, security boundaries and payment flow, with no secret material.
 - **Solana payments** — 7-day trial, then $19/month, paid on **mainnet-beta** and verified on-chain by the server before activation. The treasury address is never rendered in the UI.
 
 ## Quick start (web)
@@ -179,6 +182,13 @@ Security is layered, and the limits are stated instead of hidden.
 
 See [SECURITY.md](SECURITY.md) for the full threat model and deployment checklist.
 
+## Documentation
+
+- [User guide](https://pawloblock-byte.github.io/living-memory/) — open the **User guide** page in the live app.
+- [Whitepaper](WHITEPAPER.md) — product, memory model, architecture, security and payments.
+- [Architecture](ARCHITECTURE.md) — engine, API and data flow.
+- [Security](SECURITY.md) — threat model and deployment checklist.
+
 ## Repository layout
 
 ```
@@ -206,16 +216,3 @@ Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 MIT © Living Memory contributors. See [LICENSE](LICENSE).
 
----
-
-## بالعربية
-
-**الذاكرة الحية** طبقة ذاكرة دائمة للوكلاء الأذكياء. يتذكر الوكيل الحقائق والقرارات والتفضيلات، يتأمل تجاربه ليستخلص معرفة دائمة، ويستأنف العمل من حيث توقف بدل أن يبدأ من الصفر.
-
-- **جرّب الآن:** https://pawloblock-byte.github.io/living-memory/ — يعمل داخل المتصفح بذاكرة محلية، دون مفتاح API.
-- **التثبيت:** `npm install && npm run dev`، أو `docker compose up --build` للاستضافة الذاتية.
-- **الخصوصية:** كل شيء محلي أولًا. مفاتيح النماذج مشفّرة AES-256-GCM، ويمكن تصدير الذاكرة كاملة بصيغة JSON.
-- **الاشتراك:** تجربة 7 أيام ثم 19 دولارًا كل 30 يومًا، تُدفع على شبكة Solana الرئيسية ويتم التحقق منها على السلسلة قبل التفعيل. لا يظهر عنوان الخزينة في الواجهة إطلاقًا.
-- **الترخيص:** MIT.
-
-اقرأ [ARCHITECTURE.md](ARCHITECTURE.md) لفهم المحرك، و[SECURITY.md](SECURITY.md) لنموذج الأمان.

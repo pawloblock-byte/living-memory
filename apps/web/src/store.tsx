@@ -40,12 +40,15 @@ import { seedDemo } from './lib/seed';
 
 export type View =
   | 'overview'
+  | 'activity'
   | 'memory'
   | 'projects'
   | 'sessions'
   | 'vault'
   | 'maintenance'
   | 'subscription'
+  | 'guide'
+  | 'whitepaper'
   | 'settings';
 
 export type IdentityKind = 'wallet' | 'google' | 'demo' | 'local';

@@ -1,11 +1,12 @@
 import { useCallback, useState } from 'react';
 import { motion } from 'framer-motion';
 import {
+  BookOpen,
   Brain,
   Cpu,
+  FileText,
   Github,
   Globe,
-  Languages,
   Lock,
   ShieldCheck,
   Sparkles,
@@ -19,8 +20,8 @@ import { useI18n } from '../i18n';
 import { useApp } from '../store';
 import { APP } from '../lib/config';
 
-export function Landing() {
-  const { t, lang, setLang } = useI18n();
+export function Landing({ onOpenDoc }: { onOpenDoc: (doc: 'guide' | 'whitepaper') => void }) {
+  const { t } = useI18n();
   const { enterDemo } = useApp();
   const [authOpen, setAuthOpen] = useState(false);
   const [authMethod, setAuthMethod] = useState<AuthMethod>('wallet');
@@ -38,8 +39,11 @@ export function Landing() {
           <a className="btn btn-ghost btn-sm" href={APP.repo} target="_blank" rel="noreferrer">
             <Github size={15} /> GitHub
           </a>
-          <button className="btn btn-ghost btn-sm" onClick={() => setLang(lang === 'ar' ? 'en' : 'ar')}>
-            <Languages size={15} /> {lang === 'ar' ? 'EN' : 'عربي'}
+          <button className="btn btn-ghost btn-sm" onClick={() => onOpenDoc('guide')}>
+            <BookOpen size={15} /> Guide
+          </button>
+          <button className="btn btn-ghost btn-sm" onClick={() => onOpenDoc('whitepaper')}>
+            <FileText size={15} /> Whitepaper
           </button>
         </div>
       </div>
@@ -107,8 +111,8 @@ export function Landing() {
       <div className="landing-foot">
         <span>© {new Date().getFullYear()} Living Memory · MIT License · v{APP.version}</span>
         <span className="row" style={{ gap: 16 }}>
-          <a href={`${APP.repo}#readme`} target="_blank" rel="noreferrer">README</a>
-          <a href={`${APP.repo}/blob/main/ARCHITECTURE.md`} target="_blank" rel="noreferrer">Architecture</a>
+          <button className="link-button" onClick={() => onOpenDoc('guide')}>User guide</button>
+          <button className="link-button" onClick={() => onOpenDoc('whitepaper')}>Whitepaper</button>
           <a href={`${APP.repo}/blob/main/SECURITY.md`} target="_blank" rel="noreferrer">Security</a>
           <a href="https://solana.com" target="_blank" rel="noreferrer">Built on Solana</a>
         </span>

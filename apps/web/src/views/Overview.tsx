@@ -275,6 +275,7 @@ export function Overview() {
           <div className="card">
             <div className="card-head"><h3>{t('overview.quick')}</h3></div>
             <div className="row wrap" style={{ gap: 8 }}>
+              <button className="btn btn-ghost btn-sm" onClick={() => setView('activity')}><Activity size={14} /> Agent activity</button>
               <button className="btn btn-ghost btn-sm" onClick={() => void quick('add')}><Plus size={14} /> {t('overview.addMemory')}</button>
               <button className="btn btn-ghost btn-sm" onClick={() => void quick('maintain')}><Wrench size={14} /> {t('overview.maintain')}</button>
               <button className="btn btn-ghost btn-sm" onClick={() => void quick('reflect')}><Sparkles size={14} /> {t('overview.reflect')}</button>
