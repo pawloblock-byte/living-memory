@@ -150,7 +150,7 @@ Security is layered, and the limits are stated instead of hidden.
 **Client (web)**
 - The entire memory snapshot is encrypted at rest with AES-256-GCM using a non-extractable `CryptoKey`. Raw IndexedDB no longer contains readable memories; legacy plaintext snapshots migrate automatically.
 - A strict Content-Security-Policy is injected into the production HTML: no `unsafe-eval`, no inline scripts, no third-party JavaScript. Only Google Identity Services is allowed, for sign-in.
-- Google Fonts and all other third-party assets were removed; the UI uses the system font stack and works offline.
+- The Google Fonts stylesheet and all other third-party assets were removed; the UI uses the system font stack and works offline. Google Sign-In may load its own button font from Google.
 - No `dangerouslySetInnerHTML`, `innerHTML`, `eval` or `new Function` in application code; `npm run security:check` fails CI if one appears or if the CSP weakens.
 - LLM keys and vault files are encrypted with the same non-extractable key.
 

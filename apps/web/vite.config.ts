@@ -45,7 +45,7 @@ function securityCsp(mode: string): Plugin {
     "script-src 'self' https://accounts.google.com https://apis.google.com",
     "style-src 'self' 'unsafe-inline' https://accounts.google.com",
     "img-src 'self' data: blob: https://www.gstatic.com",
-    "font-src 'self' data:",
+    "font-src 'self' data: https://fonts.gstatic.com",
     `connect-src ${connect}`,
     'frame-src https://accounts.google.com',
     "worker-src 'self' blob:",
@@ -75,8 +75,10 @@ export default defineConfig(({ mode }) => ({
     nodePolyfills({
       globals: { Buffer: true, global: true, process: true },
       protocolImports: true,
-      // `vm` is only a transitive polyfill; excluding it keeps eval out of the bundle.
-      exclude: ['vm'],
+      // Exclude polyfills we do not need: `vm` keeps eval out of the bundle, and
+      // the Node `crypto` polyfill (crypto-browserify/elliptic) is unnecessary —
+      // the browser's native Web Crypto is used instead. Smaller attack surface.
+      exclude: ['vm', 'crypto'],
     }),
     securityCsp(mode),
   ],

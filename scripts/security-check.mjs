@@ -72,7 +72,7 @@ function scanBuiltHtml() {
   if (/script-src[^;"]*unsafe-eval/i.test(html)) errors.push('CSP allows unsafe-eval');
   if (/script-src[^;"]*unsafe-inline/i.test(html)) errors.push('CSP allows unsafe-inline scripts');
   if (/<script(?![^>]*\bsrc=)[^>]*>/i.test(html)) errors.push('built HTML contains an inline script');
-  if (/fonts\.googleapis\.com|fonts\.gstatic\.com/.test(html)) errors.push('built HTML still references Google Fonts');
+  if (/fonts\.googleapis\.com/.test(html)) errors.push('built HTML still loads the Google Fonts stylesheet');
   if (/<script[^>]+src="http:\/\//i.test(html)) errors.push('built HTML loads a script over http://');
   for (const m of html.matchAll(/<script[^>]+src="([^"]+)"/g)) {
     const src = m[1];

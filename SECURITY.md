@@ -33,7 +33,7 @@ This is the most important section to read honestly.
 - A non-extractable `CryptoKey` **cannot be exported** as text. That is real: a script cannot read the raw key and send it away.
 - A non-extractable key **does not prevent misuse**. If an attacker executes JavaScript in the app's origin (XSS, malicious extension, compromised dependency), it can call the app's own `crypto.subtle.decrypt` path and read memory while the page is open. The key stays inside the browser, but the data does not.
 - Therefore local encryption protects against **data theft at rest** — a copied IndexedDB, a stolen backup, a curious person with file access — not against an **active compromised session**.
-- What we do to reduce XSS probability: a production CSP with no `unsafe-eval` and no inline scripts, no `innerHTML`/`eval` sinks in the codebase, no third-party fonts, no analytics, and only Google Identity Services as an allowed script. `npm run security:check` fails CI if a sink or a weakened CSP appears.
+- What we do to reduce XSS probability: a production CSP with no `unsafe-eval` and no inline scripts, no `innerHTML`/`eval` sinks in the codebase, no Google Fonts stylesheet, no analytics, and only Google Identity Services as an allowed script. `npm run security:check` fails CI if a sink or a weakened CSP appears.
 - What we cannot do from inside a browser: prove the page is untampered, sandbox a malicious extension, or protect a device that is already unlocked and controlled by an attacker.
 
 Practical guidance: use a dedicated browser profile for wallets and memory, keep extensions minimal and updated, lock your device, enable full-disk encryption, and prefer the self-hosted/API mode behind your own domain if you need stronger isolation and auditable headers.
@@ -46,7 +46,7 @@ Practical guidance: use a dedicated browser profile for wallets and memory, keep
 default-src 'self'; base-uri 'self'; object-src 'none';
 script-src 'self' https://accounts.google.com https://apis.google.com;
 style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://www.gstatic.com;
-font-src 'self' data:;
+font-src 'self' data: https://fonts.gstatic.com;
 connect-src 'self' https://api.mainnet-beta.solana.com https://api.coingecko.com https://accounts.google.com https://oauth2.googleapis.com;
 frame-src https://accounts.google.com; worker-src 'self' blob:; manifest-src 'self'; form-action 'self'
 ```
@@ -131,7 +131,7 @@ Do not treat local IndexedDB state as an authorization boundary. Any security-re
 
 ## Residual dependency risk
 
-`@solana/web3.js` 1.x pulls `jayson`/`stream-json`/`uuid` and, through the browser polyfills, `crypto-browserify`/`elliptic`. `npm audit` currently reports low/moderate advisories in those transitive packages; there is no non-breaking upstream fix on the 1.x line. CI blocks **high** and **critical** advisories and the code paths we use are limited to building and submitting a SOL transfer (no key generation, no signing, no untrusted JSON streaming). Track the 1.x line and revisit when the v2/v3 transaction API is adopted. Do not describe the dependency tree as vulnerability-free.
+`@solana/web3.js` 1.x pulls `jayson`/`stream-json`/`uuid`, and the polyfill toolchain exposes `crypto-browserify`/`elliptic` in `node_modules`. `npm audit` reports low/moderate advisories there; there is no non-breaking upstream fix on the 1.x line. Mitigations: the web bundle **excludes** the Node `crypto` and `vm` polyfills, so `crypto-browserify`, `elliptic` and eval are not shipped to users (bundle shrank from ~1.46 MB to ~0.85 MB); native Web Crypto is used instead. Our web3 usage is limited to building/submitting a SOL transfer (no key generation, no signing, no untrusted JSON streaming). CI blocks **high** and **critical** advisories. Track the 1.x line and revisit when the v2/v3 transaction API is adopted. Do not describe the dependency tree as vulnerability-free.
 
 ## Deployment checklist
 
