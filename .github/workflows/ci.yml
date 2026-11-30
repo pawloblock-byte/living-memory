@@ -23,3 +23,7 @@ jobs:
         run: npm run test:solana
       - name: Build web
         run: npm run build
+      - name: Security regression gate (DOM sinks + CSP)
+        run: npm run security:check
+      - name: Dependency audit
+        run: npm audit --audit-level=high

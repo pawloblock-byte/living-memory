@@ -1,14 +1,81 @@
-import { defineConfig } from 'vite';
+import { defineConfig, loadEnv, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import { nodePolyfills } from 'vite-plugin-node-polyfills';
 
 const isPages = process.env.GITHUB_PAGES === '1';
 
-export default defineConfig({
+function originOf(value: string | undefined, fallback: string): string {
+  try {
+    return new URL(value || fallback).origin;
+  } catch {
+    return fallback;
+  }
+}
+
+/**
+ * Inject a strict CSP into the production HTML. Meta CSP cannot express
+ * frame-ancestors; the nginx image adds that plus HSTS and other headers.
+ * GitHub Pages cannot send custom headers, so the meta policy is the baseline
+ * there. We stay compatible with Google Identity Services and the configured
+ * RPC / API origins, and forbid eval, inline scripts and third-party JS.
+ */
+function securityCsp(mode: string): Plugin {
+  const env = loadEnv(mode, process.cwd(), '');
+  const rpc = originOf(env.VITE_SOLANA_RPC, 'https://api.mainnet-beta.solana.com');
+  const rpcWs = rpc.replace(/^http/, 'ws');
+  const api = env.VITE_API_URL ? originOf(env.VITE_API_URL, '') : '';
+  const connect = Array.from(
+    new Set([
+      "'self'",
+      rpc,
+      rpcWs,
+      api,
+      'https://api.coingecko.com',
+      'https://accounts.google.com',
+      'https://oauth2.googleapis.com',
+    ].filter(Boolean)),
+  ).join(' ');
+  const csp = [
+    "default-src 'self'",
+    "base-uri 'self'",
+    "object-src 'none'",
+    "script-src 'self' https://accounts.google.com https://apis.google.com",
+    "style-src 'self' 'unsafe-inline' https://accounts.google.com",
+    "img-src 'self' data: blob: https://www.gstatic.com",
+    "font-src 'self' data:",
+    `connect-src ${connect}`,
+    'frame-src https://accounts.google.com',
+    "worker-src 'self' blob:",
+    "manifest-src 'self'",
+    "form-action 'self'",
+  ].join('; ');
+
+  return {
+    name: 'living-memory-csp',
+    apply: 'build',
+    transformIndexHtml() {
+      return [
+        {
+          tag: 'meta',
+          attrs: { 'http-equiv': 'Content-Security-Policy', content: csp },
+          injectTo: 'head-prepend',
+        },
+      ];
+    },
+  };
+}
+
+export default defineConfig(({ mode }) => ({
   base: isPages ? '/living-memory/' : '/',
   plugins: [
     react(),
-    nodePolyfills({ globals: { Buffer: true, global: true, process: true }, protocolImports: true }),
+    nodePolyfills({
+      globals: { Buffer: true, global: true, process: true },
+      protocolImports: true,
+      // `vm` is only a transitive polyfill; excluding it keeps eval out of the bundle.
+      exclude: ['vm'],
+    }),
+    securityCsp(mode),
   ],
   define: {
     'process.env.NODE_ENV': JSON.stringify(process.env.NODE_ENV ?? 'production'),
@@ -21,4 +88,4 @@ export default defineConfig({
   },
   server: { host: '0.0.0.0', port: 5173 },
   preview: { host: '0.0.0.0', port: 4173 },
-});
+}));

@@ -8,7 +8,7 @@ import type { EngineState } from '@living-memory/shared-types';
 export interface Driver {
   kind: 'sqlite' | 'postgres';
   all<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]>;
-  run(sql: string, params?: unknown[]): Promise<void>;
+  run(sql: string, params?: unknown[]): Promise<number>;
   exec(sql: string): Promise<void>;
   close(): Promise<void>;
 }
@@ -25,7 +25,8 @@ export async function createDriver(): Promise<Driver> {
         return res.rows as T[];
       },
       async run(sql: string, params: unknown[] = []) {
-        await pool.query(toPg(sql), params);
+        const res = await pool.query(toPg(sql), params);
+        return res.rowCount ?? 0;
       },
       async exec(sql: string) {
         await pool.query(sql);
@@ -47,7 +48,8 @@ export async function createDriver(): Promise<Driver> {
       return db.prepare(sql).all(...(params as never[])) as T[];
     },
     async run(sql: string, params: unknown[] = []) {
-      db.prepare(sql).run(...(params as never[]));
+      const result = db.prepare(sql).run(...(params as never[]));
+      return Number(result.changes ?? 0);
     },
     async exec(sql: string) {
       db.exec(sql);
@@ -192,13 +194,14 @@ export async function createNonceRow(db: Driver, nonce: string): Promise<void> {
 }
 
 export async function consumeNonceRow(db: Driver, nonce: string, maxAgeMs = 10 * 60_000): Promise<boolean> {
-  const rows = await db.all<{ created_at: number; used: number }>('SELECT created_at, used FROM nonces WHERE nonce = ?', [nonce]);
-  const row = rows[0];
-  if (!row || row.used) return false;
-  if (Date.now() - Number(row.created_at) > maxAgeMs) return false;
-  await db.run('UPDATE nonces SET used = 1 WHERE nonce = ?', [nonce]);
+  const cutoff = Date.now() - maxAgeMs;
+  // Atomic single-use claim: two concurrent requests cannot both win.
+  const claimed = await db.run('UPDATE nonces SET used = 1 WHERE nonce = ? AND used = 0 AND created_at >= ?', [
+    nonce,
+    cutoff,
+  ]);
   await db.run('DELETE FROM nonces WHERE created_at < ?', [Date.now() - 24 * 3600_000]);
-  return true;
+  return claimed === 1;
 }
 
 

@@ -13,6 +13,8 @@ services:
       MASTER_KEY: ${MASTER_KEY:-}
       JWT_SECRET: ${JWT_SECRET:-}
       GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8080}
+      TRUST_PROXY: ${TRUST_PROXY:-0}
     ports:
       - "8787:8787"
     volumes:

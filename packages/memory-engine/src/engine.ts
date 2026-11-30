@@ -855,9 +855,12 @@ export class LivingMemoryEngine {
   }
 
   async importState(json: string): Promise<void> {
-    const parsed = JSON.parse(json) as { state?: EngineState } | EngineState;
-    const state = 'state' in parsed && parsed.state ? parsed.state : (parsed as EngineState);
-    this.state = { ...emptyState(), ...state, meta: { ...emptyState().meta, ...state.meta } };
+    const parsed = JSON.parse(json) as unknown;
+    const candidate =
+      parsed && typeof parsed === 'object' && 'state' in parsed
+        ? (parsed as { state?: unknown }).state
+        : parsed;
+    this.state = sanitizeEngineState(candidate);
     await this.commit();
   }
 
@@ -872,3 +875,51 @@ export class LivingMemoryEngine {
   }
 }
 
+
+
+/**
+ * Strictly rebuild an imported state from known keys. This prevents prototype
+ * pollution and malformed files from installing invalid shapes, and drops
+ * entries that are missing the fields the engine relies on.
+ */
+function sanitizeEngineState(input: unknown): EngineState {
+  if (!input || typeof input !== 'object') throw new Error('invalid memory export');
+  const raw = input as Record<string, unknown>;
+  const arrays = ['memories', 'links', 'projects', 'sessions', 'logs', 'agents'];
+  for (const key of arrays) {
+    if (!Array.isArray(raw[key])) throw new Error(`invalid memory export: ${key} must be an array`);
+  }
+  const str = (v: unknown): v is string => typeof v === 'string' && v.length > 0;
+  const memories = (raw.memories as unknown[]).filter(
+    (m): m is Memory => !!m && typeof m === 'object' && str((m as Memory).id) && str((m as Memory).agentId) && typeof (m as Memory).content === 'string',
+  );
+  const links = (raw.links as unknown[]).filter(
+    (l): l is MemoryLink => !!l && typeof l === 'object' && str((l as MemoryLink).id) && str((l as MemoryLink).sourceId) && str((l as MemoryLink).targetId),
+  );
+  const projects = (raw.projects as unknown[]).filter(
+    (p): p is Project => !!p && typeof p === 'object' && str((p as Project).id) && str((p as Project).agentId) && str((p as Project).name),
+  );
+  const sessions = (raw.sessions as unknown[]).filter(
+    (x): x is Session => !!x && typeof x === 'object' && str((x as Session).id) && str((x as Session).agentId),
+  );
+  const logs = (raw.logs as unknown[]).filter(
+    (l): l is MaintenanceLog => !!l && typeof l === 'object' && str((l as MaintenanceLog).id) && str((l as MaintenanceLog).agentId),
+  );
+  const agents = (raw.agents as unknown[]).filter(
+    (a): a is Agent => !!a && typeof a === 'object' && str((a as Agent).id) && str((a as Agent).userId),
+  );
+  const meta = raw.meta && typeof raw.meta === 'object' ? (raw.meta as Partial<EngineState['meta']>) : {};
+  return {
+    memories,
+    links,
+    projects,
+    sessions,
+    logs,
+    agents,
+    meta: {
+      version: 1,
+      lastMaintenanceAt: typeof meta.lastMaintenanceAt === 'number' ? meta.lastMaintenanceAt : 0,
+      lastReflectionAt: typeof meta.lastReflectionAt === 'number' ? meta.lastReflectionAt : 0,
+    },
+  };
+}

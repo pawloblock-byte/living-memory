@@ -30,11 +30,14 @@ npm run typecheck
 npm test
 npm run test:solana
 npm run build
+npm run security:check
 ```
 
 - Add or update tests for behavior changes, especially in `packages/memory-engine` and `packages/solana-gate`.
 - Keep the public API types in `packages/shared-types` coherent. If you change a type, update every consumer.
 - Do not commit secrets, `.env`, `data/`, SQLite files or `dist/`.
+- Never introduce `dangerouslySetInnerHTML`, `innerHTML`, `insertAdjacentHTML`, `document.write`, `eval`, `new Function` or `srcdoc`. Add a DOM sink only with an explicit security review; CI will fail otherwise.
+- Do not add third-party runtime scripts, fonts, analytics or CDNs. Keep the CSP strict.
 - Do not add comments that restate the code. Explain *why* when it is non-obvious.
 
 ## Project conventions

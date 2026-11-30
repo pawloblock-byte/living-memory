@@ -140,7 +140,33 @@ The compose file runs the API with a persistent volume (`lm-data`) and the web a
 - Payment is a plain SOL transfer to the project treasury on **Solana mainnet-beta**, approved in the user's wallet.
 - The browser builds the transfer, the wallet signs it, then the server independently verifies the transaction (`getTransaction`) for recipient, amount and sender before activating the subscription. Client claims are never trusted.
 - The treasury address is configuration, not UI. It is never rendered in the product.
+- **Static demo vs. enforcement:** the GitHub Pages build activates the subscription locally to demonstrate the flow; it is not a payment boundary. Only the API verifies the transaction on-chain before activation.
 - **Not implemented yet:** fully automatic on-chain recurring billing through the Solana Subscriptions program. Current activation is per period; renewal is a new verified payment. This is stated plainly instead of pretending otherwise.
+
+## Security model
+
+Security is layered, and the limits are stated instead of hidden.
+
+**Client (web)**
+- The entire memory snapshot is encrypted at rest with AES-256-GCM using a non-extractable `CryptoKey`. Raw IndexedDB no longer contains readable memories; legacy plaintext snapshots migrate automatically.
+- A strict Content-Security-Policy is injected into the production HTML: no `unsafe-eval`, no inline scripts, no third-party JavaScript. Only Google Identity Services is allowed, for sign-in.
+- Google Fonts and all other third-party assets were removed; the UI uses the system font stack and works offline.
+- No `dangerouslySetInnerHTML`, `innerHTML`, `eval` or `new Function` in application code; `npm run security:check` fails CI if one appears or if the CSP weakens.
+- LLM keys and vault files are encrypted with the same non-extractable key.
+
+**Server**
+- Helmet security headers, per-route rate limits (auth/payment), 1 MB body limit and request timeouts.
+- Single-use nonces with an atomic claim, ed25519 signature verification, HMAC JWTs, and production startup refuses to run without `JWT_SECRET` and `MASTER_KEY`.
+- Explicit CORS allowlist in production (`CORS_ORIGINS`); ownership checks on every agent route.
+- Payments are verified on-chain, priced at the live SOL rate with tolerance, and each signature can activate only one account.
+
+**Honest limits — read this**
+- No browser app can fully protect against **active XSS** or a **malicious extension** running in the same origin. A non-extractable key cannot be exported, but injected code can call the app's own decrypt functions while the page is open. Encryption protects data at rest (stolen disk/backup, casual inspection), not a compromised live session.
+- Anyone with **physical access** and an unlocked browser profile can read the decrypted session. Use full-disk encryption, a separate browser profile, and lock your device.
+- **GitHub Pages cannot send custom HTTP headers.** The meta CSP covers script execution there, but `frame-ancestors`/HSTS/COOP require a real server. The included nginx image sets the full set; use it (or Cloudflare) for a hardened deployment.
+- Wallet extensions inject provider scripts by design; only install reputable wallets and keep them updated.
+
+See [SECURITY.md](SECURITY.md) for the full threat model and deployment checklist.
 
 ## Repository layout
 
@@ -157,9 +183,10 @@ packages/shared-types    shared domain types
 
 ```bash
 npm run typecheck
-npm test             # memory engine
+npm test             # memory engine + encrypted persistence
 npm run test:solana  # payment gate
 npm run build
+npm run security:check  # DOM sinks, cleartext URLs, production CSP
 ```
 
 Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).

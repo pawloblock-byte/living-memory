@@ -27,7 +27,7 @@ Pure domain types: `Memory`, `Project`, `Session`, `Agent`, `EngineState`, `Reta
 ### `packages/memory-engine`
 The core. Pure TypeScript, no I/O except an injectable `Persistence` and optional `Embedder`/`Summarizer`.
 
-**Persistence** is a single snapshot: `load(): EngineState` and `save(state)`. This makes export/import trivial and works identically over IndexedDB, memory, SQLite or PostgreSQL. Large deployments can replace it with a row-per-memory adapter without touching the engine API.
+**Persistence** is a single snapshot: `load(): EngineState` and `save(state)`. This makes export/import trivial and works identically over IndexedDB, memory, SQLite or PostgreSQL. `IndexedDbPersistence` accepts an injected `Encryptor`, so the browser stores the snapshot as an AES-256-GCM envelope and transparently migrates legacy plaintext. Large deployments can replace it with a row-per-memory adapter without touching the engine API.
 
 **Retain pipeline**
 1. Normalize content, tags and subject.
@@ -84,13 +84,15 @@ Uniform `LLMAdapter` interface with `chat(messages, options)`:
 ## Web app
 
 - `src/store.tsx` — `AppProvider`: profiles (`profile:<userId>` in IndexedDB), auth (wallet, Google, demo), onboarding, chat orchestration, subscription, export/import, hourly maintenance.
-- `src/lib/crypto.ts` — a non-extractable AES-256-GCM `CryptoKey` held in IndexedDB encrypts LLM keys and vault files. Keys never leave the device.
+- `src/lib/crypto.ts` — a non-extractable AES-256-GCM `CryptoKey` held in IndexedDB encrypts the **entire engine snapshot**, LLM keys and vault files. Keys never leave the device. This protects data at rest; it cannot stop active XSS from calling decrypt while the app is open (see SECURITY.md).
 - `src/lib/wallet.ts` — wallet connect, ed25519 signature verification, Google GIS, SOL price + payment, explorer links.
 - `src/lib/idb.ts` — a tiny promise wrapper over IndexedDB.
 - `src/views/*` — Overview, Memory, Projects, Sessions, Vault, Maintenance, Subscription, Settings.
 - `src/i18n.tsx` — English/Arabic dictionaries; `dir="rtl"` is applied automatically for Arabic; default follows the browser locale.
 
-Static hosting (GitHub Pages) uses `GITHUB_PAGES=1` to set the `/living-memory/` base path. No server is required.
+Static hosting (GitHub Pages) uses `GITHUB_PAGES=1` to set the `/living-memory/` base path. No server is required. The production build injects a strict CSP meta tag (no inline scripts, no eval, no third-party fonts) and CI verifies it with `scripts/security-check.mjs`. Meta CSP cannot express `frame-ancestors`; the nginx image adds the full header set.
+
+Secrets are handled defensively: the web app uses a non-extractable key, the API encrypts with AES-256-GCM and refuses to start in production without `JWT_SECRET` and `MASTER_KEY`.
 
 ## API
 
@@ -101,7 +103,9 @@ Fastify + `@fastify/cors`. Two interchangeable drivers behind one interface:
 
 Tables: `memory_state` (portable JSON snapshot keyed by id), `app_users` (wallet/google identity, encrypted LLM key), `subscriptions` (JSON per user), `nonces` (single-use, 10-minute TTL, cleaned up on use), `used_payments` (one row per on-chain signature, prevents replay across accounts).
 
-Auth: single-use nonce + ed25519 signature verification (tweetnacl/bs58) or Google `tokeninfo`; HMAC-SHA256 JWT with constant-time comparison; bearer on every protected route. Every agent route checks `agent.userId === user.id` before touching memory.
+Auth: single-use nonce claimed atomically (`UPDATE … WHERE used = 0`) + ed25519 signature verification (tweetnacl/bs58) or Google `tokeninfo`; HMAC-SHA256 JWT with constant-time comparison; bearer on every protected route. Every agent route checks `agent.userId === user.id` before touching memory.
+
+Hardening: Helmet headers, 300 req/min global + 10 req/min on auth/payment routes, 1 MB body limit, 30s timeout, explicit CORS allowlist in production, generic 500 messages, and `used_payments` replay protection. `security:check` plus `npm audit` run in CI.
 
 Secrets at rest: LLM API keys are AES-256-GCM encrypted with a key derived from `MASTER_KEY` (`v1:iv:tag:ciphertext`, base64url). Missing `MASTER_KEY` falls back to a development key and logs a warning — never do that in production.
 
@@ -130,5 +134,6 @@ user message
 ## Testing
 
 - `packages/memory-engine/test/engine.test.ts` — retention, dedup, supersession, recall, reflection, maintenance, projects, sessions, resume, export/import.
+- `packages/memory-engine/test/encrypted-store.test.ts` — encrypted snapshot at rest, legacy migration, refusal without a decryptor (fake-indexeddb).
 - `packages/solana-gate/test/gate.test.ts` — trial, access state ordering, activation, price conversion, payment verification paths.
 - `tsc` project check covers packages + API; Vite build covers the SPA.

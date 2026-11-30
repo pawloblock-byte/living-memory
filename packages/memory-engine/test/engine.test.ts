@@ -153,7 +153,17 @@ async function main() {
     assert.ok(hits.some((h) => h.memory.content.includes('Portable memory fact')));
   });
 
-  assert.ok(passed >= 12, 'expected all tests to run');
+  await ok('import rejects malformed state and ignores prototype keys', async () => {
+    const engine = await new LivingMemoryEngine(new MemoryPersistence()).init();
+    await assert.rejects(() => engine.importState('{"memories":{}}'), /invalid memory export/);
+    await engine.importState(
+      '{"__proto__":{"polluted":true},"memories":[],"links":[],"projects":[],"sessions":[],"logs":[],"agents":[],"meta":{}}',
+    );
+    assert.equal(({} as Record<string, unknown>).polluted, undefined);
+    assert.equal(engine.listMemories({ agentId: AGENT }).total, 0);
+  });
+
+  assert.ok(passed >= 13, 'expected all tests to run');
   console.log(`\n${passed} tests passed`);
 }
 

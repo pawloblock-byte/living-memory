@@ -31,17 +31,37 @@ export class MemoryPersistence implements Persistence {
 }
 
 /**
+ * Symmetric string encryption used to seal the snapshot at rest. The browser
+ * implementation uses a non-extractable AES-256-GCM CryptoKey; the engine only
+ * sees ciphertext and never the key.
+ */
+export interface Encryptor {
+  encrypt(plaintext: string): Promise<string>;
+  decrypt(ciphertext: string): Promise<string>;
+}
+
+export interface IndexedDbOptions {
+  encryptor?: Encryptor;
+}
+
+/**
  * Browser persistence backed by IndexedDB. One record holds the whole living
  * state so export/import and recovery are trivial. For very large stores the
  * Postgres adapter (server) is the recommended backend.
+ *
+ * When an `encryptor` is supplied, the snapshot is stored as an encrypted
+ * envelope instead of a plain object. Legacy plaintext snapshots are migrated
+ * transparently on first load.
  */
 export class IndexedDbPersistence implements Persistence {
   private dbName: string;
   private storeName = 'living-memory';
   private key = 'state';
+  private encryptor?: Encryptor;
 
-  constructor(dbName = 'living-memory') {
+  constructor(dbName = 'living-memory', options: IndexedDbOptions = {}) {
     this.dbName = dbName;
+    this.encryptor = options.encryptor;
   }
 
   private open(): Promise<IDBDatabase> {
@@ -56,13 +76,13 @@ export class IndexedDbPersistence implements Persistence {
     });
   }
 
-  async load(): Promise<EngineState | undefined> {
+  private async readRaw(): Promise<unknown> {
     const db = await this.open();
     try {
       return await new Promise((resolve, reject) => {
         const tx = db.transaction(this.storeName, 'readonly');
         const req = tx.objectStore(this.storeName).get(this.key);
-        req.onsuccess = () => resolve(req.result as EngineState | undefined);
+        req.onsuccess = () => resolve(req.result);
         req.onerror = () => reject(req.error);
       });
     } finally {
@@ -70,17 +90,41 @@ export class IndexedDbPersistence implements Persistence {
     }
   }
 
-  async save(state: EngineState): Promise<void> {
+  private async writeRaw(value: unknown): Promise<void> {
     const db = await this.open();
     try {
       await new Promise<void>((resolve, reject) => {
         const tx = db.transaction(this.storeName, 'readwrite');
-        tx.objectStore(this.storeName).put(state, this.key);
+        tx.objectStore(this.storeName).put(value, this.key);
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(tx.error);
       });
     } finally {
       db.close();
     }
+  }
+
+  async load(): Promise<EngineState | undefined> {
+    const raw = (await this.readRaw()) as { __encrypted?: string } | EngineState | undefined;
+    if (!raw) return undefined;
+
+    if (typeof raw === 'object' && typeof (raw as { __encrypted?: unknown }).__encrypted === 'string') {
+      if (!this.encryptor) {
+        throw new Error('This mind is encrypted. A decryptor is required to open it.');
+      }
+      const json = await this.encryptor.decrypt((raw as { __encrypted: string }).__encrypted);
+      return JSON.parse(json) as EngineState;
+    }
+
+    // Legacy plaintext snapshot: migrate it to an encrypted envelope.
+    if (this.encryptor) await this.save(raw as EngineState);
+    return raw as EngineState;
+  }
+
+  async save(state: EngineState): Promise<void> {
+    const value = this.encryptor
+      ? { __encrypted: await this.encryptor.encrypt(JSON.stringify(state)), v: 2 }
+      : state;
+    await this.writeRaw(value);
   }
 }

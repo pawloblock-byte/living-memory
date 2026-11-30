@@ -33,7 +33,7 @@ import {
 } from '@living-memory/solana-gate';
 import { APP, STORAGE_KEYS } from './lib/config';
 import { idbGet, idbSet } from './lib/idb';
-import { decryptString, encryptString, randomNonce, type EncryptedBlob } from './lib/crypto';
+import { decryptString, encryptString, randomNonce, snapshotEncryptor, type EncryptedBlob } from './lib/crypto';
 import { connectWallet, paySubscription, signInWithGoogle, disconnectWallet } from './lib/wallet';
 import { seedDemo } from './lib/seed';
 
@@ -147,7 +147,10 @@ const DEFAULT_SETTINGS: AppSettings = {
 };
 
 export function AppProvider({ children }: { children: ReactNode }) {
-  const engine = useMemo(() => new LivingMemoryEngine(new IndexedDbPersistence(STORAGE_KEYS.engine)), []);
+  const engine = useMemo(
+    () => new LivingMemoryEngine(new IndexedDbPersistence(STORAGE_KEYS.engine, { encryptor: snapshotEncryptor })),
+    [],
+  );
   const [ready, setReady] = useState(false);
   const [config, setConfig] = useState<Profile | null>(null);
   const [pending, setPending] = useState<Identity | null>(null);

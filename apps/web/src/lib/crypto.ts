@@ -1,3 +1,4 @@
+import type { Encryptor } from '@living-memory/memory-engine';
 import { idbGet, idbSet } from './idb';
 
 const enc = new TextEncoder();
@@ -65,3 +66,21 @@ export async function decryptString(blob: EncryptedBlob): Promise<string> {
 export function randomNonce(bytes = 16): string {
   return toB64(crypto.getRandomValues(new Uint8Array(bytes)));
 }
+
+
+/**
+ * Encryptor for the engine snapshot. It seals the entire mind at rest with the
+ * non-extractable master key. Limitation, stated plainly: an active XSS or a
+ * malicious extension running in this origin can call these functions while
+ * the app is open, so this protects data at rest, not an actively compromised
+ * page. CSP, a tiny dependency surface and no third-party scripts reduce that
+ * attack surface; they cannot eliminate it.
+ */
+export const snapshotEncryptor: Encryptor = {
+  async encrypt(plaintext: string): Promise<string> {
+    return JSON.stringify(await encryptString(plaintext));
+  },
+  async decrypt(ciphertext: string): Promise<string> {
+    return decryptString(JSON.parse(ciphertext) as EncryptedBlob);
+  },
+};

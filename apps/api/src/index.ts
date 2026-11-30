@@ -1,5 +1,7 @@
 import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify';
 import cors from '@fastify/cors';
+import helmet from '@fastify/helmet';
+import rateLimit from '@fastify/rate-limit';
 import { LivingMemoryEngine } from '@living-memory/memory-engine';
 import type { Agent, MemoryNetwork, MemoryType } from '@living-memory/shared-types';
 import { createAdapter, summarizeEpisodes, type ProviderId } from '@living-memory/llm-adapters';
@@ -114,18 +116,47 @@ async function adapterFor(user: StoredUser, agent: Agent, model?: string) {
 }
 
 async function buildServer() {
+  if (process.env.NODE_ENV === 'production') {
+    const missing = ['JWT_SECRET', 'MASTER_KEY'].filter((k) => !process.env[k]);
+    if (missing.length) throw new Error(`refusing to start in production without: ${missing.join(', ')}`);
+  }
+
   driver = await createDriver();
   await initSchema(driver);
   engine = await new LivingMemoryEngine(new DbStateStore(driver)).init();
 
-  const app = Fastify({ logger: true, bodyLimit: 4 * 1024 * 1024 });
-  await app.register(cors, { origin: true, methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'] });
+  const app = Fastify({
+    logger: true,
+    bodyLimit: 1024 * 1024,
+    connectionTimeout: 30_000,
+    trustProxy: process.env.TRUST_PROXY === '1',
+  });
+
+  await app.register(helmet, {
+    contentSecurityPolicy: false,
+    crossOriginResourcePolicy: { policy: 'cross-origin' },
+    referrerPolicy: { policy: 'no-referrer' },
+  });
+
+  await app.register(rateLimit, { max: 300, timeWindow: '1 minute' });
+
+  const allowedOrigins = (process.env.CORS_ORIGINS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  await app.register(cors, {
+    // In production an explicit allowlist is required; same-origin otherwise.
+    origin: allowedOrigins.length ? allowedOrigins : process.env.NODE_ENV === 'production' ? false : true,
+    methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+    maxAge: 86400,
+  });
 
   app.setErrorHandler((err, _req, reply) => {
     const e = err as { statusCode?: number; message?: string };
     const status = e.statusCode ?? 500;
     app.log.error(err);
-    reply.code(status).send({ error: e.message ?? 'internal error' });
+    const message = status >= 500 && process.env.NODE_ENV === 'production' ? 'internal error' : e.message ?? 'internal error';
+    reply.code(status).send({ error: message });
   });
 
   app.get('/health', async () => ({
@@ -140,14 +171,16 @@ async function buildServer() {
 
   /* ----------------------------- Auth ----------------------------- */
 
-  app.post('/auth/nonce', async () => {
+  const authLimit = { config: { rateLimit: { max: 10, timeWindow: '1 minute' } } };
+
+  app.post('/auth/nonce', authLimit, async () => {
     const nonce = makeNonce();
     await createNonceRow(driver, nonce);
     const message = `Living Memory wants you to sign in.\n\nNonce: ${nonce}\nIssued: ${new Date().toISOString()}\n\nThis signature proves you own this wallet. It costs nothing.`;
     return { nonce, message };
   });
 
-  app.post('/auth/wallet', async (req, reply) => {
+  app.post('/auth/wallet', authLimit, async (req, reply) => {
     const { walletAddress, message, signature, nonce } = (req.body ?? {}) as Record<string, string>;
     if (!walletAddress || !message || !signature || !nonce) {
       return reply.code(400).send({ error: 'walletAddress, message, signature and nonce are required' });
@@ -167,7 +200,7 @@ async function buildServer() {
     return { token: signToken(existing?.id ?? userId), userId: existing?.id ?? userId };
   });
 
-  app.post('/auth/google', async (req, reply) => {
+  app.post('/auth/google', authLimit, async (req, reply) => {
     const { credential } = (req.body ?? {}) as { credential?: string };
     if (!credential) return reply.code(400).send({ error: 'credential is required' });
     const profile = await verifyGoogleCredential(credential);
@@ -528,7 +561,7 @@ async function buildServer() {
     return { subscription: sub, access: evaluateAccess(sub, Date.now(), PLAN), plan: { priceUsd: PLAN.priceUsd, trialDays: PLAN.trialDays, graceDays: PLAN.graceDays, network: PLAN.network } };
   });
 
-  app.post('/subscription/activate', async (req, reply) => {
+  app.post('/subscription/activate', { config: { rateLimit: { max: 10, timeWindow: '1 minute' } } }, async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
     const { signature } = (req.body ?? {}) as { signature?: string };
