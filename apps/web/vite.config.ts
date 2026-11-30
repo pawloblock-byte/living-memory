@@ -21,9 +21,12 @@ function originOf(value: string | undefined, fallback: string): string {
  */
 function securityCsp(mode: string): Plugin {
   const env = loadEnv(mode, process.cwd(), '');
-  const rpc = originOf(env.VITE_SOLANA_RPC, 'https://api.mainnet-beta.solana.com');
+  // VITE_* may arrive as a real build env (Docker/CI) or from a local .env file.
+  const rpcValue = process.env.VITE_SOLANA_RPC || env.VITE_SOLANA_RPC;
+  const apiValue = process.env.VITE_API_URL || env.VITE_API_URL;
+  const rpc = originOf(rpcValue, 'https://api.mainnet-beta.solana.com');
   const rpcWs = rpc.replace(/^http/, 'ws');
-  const api = env.VITE_API_URL ? originOf(env.VITE_API_URL, '') : '';
+  const api = apiValue ? originOf(apiValue, '') : '';
   const connect = Array.from(
     new Set([
       "'self'",
