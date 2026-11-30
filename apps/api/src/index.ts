@@ -201,6 +201,9 @@ async function buildServer() {
   });
 
   app.post('/auth/google', authLimit, async (req, reply) => {
+    if (process.env.NODE_ENV === 'production' && !process.env.GOOGLE_CLIENT_ID) {
+      return reply.code(503).send({ error: 'Google sign-in is not configured' });
+    }
     const { credential } = (req.body ?? {}) as { credential?: string };
     if (!credential) return reply.code(400).send({ error: 'credential is required' });
     const profile = await verifyGoogleCredential(credential);
