@@ -1380,6 +1380,25 @@ async function main() {
   const { app } = await buildServer();
   await app.listen({ port: PORT, host: '0.0.0.0' });
   console.log(`Living Memory API on :${PORT}`);
+
+  let closing = false;
+  const shutdown = async (signal: string) => {
+    if (closing) return;
+    closing = true;
+    app.log.info({ signal }, 'shutting down');
+    try {
+      await app.close();
+    } finally {
+      try {
+        await driver.close();
+      } catch {
+        // best effort: the embedded database flushes its WAL on clean close
+      }
+      process.exit(0);
+    }
+  };
+  process.on('SIGINT', () => void shutdown('SIGINT'));
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
