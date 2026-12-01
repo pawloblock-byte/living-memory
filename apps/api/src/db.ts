@@ -1,4 +1,3 @@
-import { DatabaseSync } from 'node:sqlite';
 import { PGlite } from '@electric-sql/pglite';
 import { Pool } from 'pg';
 import { mkdirSync } from 'node:fs';
@@ -40,20 +39,36 @@ export async function createDriver(): Promise<Driver> {
     };
   }
   if (url && /^postgres(ql)?:\/\//.test(url)) {
-    const pool = new Pool({ connectionString: url, max: 10 });
-    await pool.query('SELECT 1');
+    const pool = new Pool({
+      connectionString: url,
+      max: 5,
+      idleTimeoutMillis: 10_000,
+      connectionTimeoutMillis: 10_000,
+      allowExitOnIdle: true,
+    });
+    pool.on('error', (err) => console.warn('[db] idle postgres client error:', err.message));
+    const query = (text: string, params: unknown[] = []) => retryClosedConnection(() => pool.query(toPg(text), params));
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await query('SELECT 1');
+        break;
+      } catch (err) {
+        if (attempt >= 5) throw err;
+        await new Promise((resolve) => setTimeout(resolve, attempt * 500));
+      }
+    }
     return {
       kind: 'postgres',
       async all<T>(sql: string, params: unknown[] = []) {
-        const res = await pool.query(toPg(sql), params);
+        const res = await query(sql, params);
         return res.rows as T[];
       },
       async run(sql: string, params: unknown[] = []) {
-        const res = await pool.query(toPg(sql), params);
+        const res = await query(sql, params);
         return res.rowCount ?? 0;
       },
       async exec(sql: string) {
-        await pool.query(sql);
+        await query(sql);
       },
       async close() {
         await pool.end();
@@ -61,6 +76,7 @@ export async function createDriver(): Promise<Driver> {
     };
   }
 
+  const { DatabaseSync } = await import('node:sqlite');
   const file = process.env.SQLITE_PATH || `${process.env.DATA_DIR || './data'}/living-memory.sqlite`;
   mkdirSync(dirname(file), { recursive: true });
   const db = new DatabaseSync(file);
@@ -82,6 +98,23 @@ export async function createDriver(): Promise<Driver> {
       db.close();
     },
   };
+}
+
+/**
+ * Managed/serverless Postgres pauses idle instances and drops their TCP
+ * connections. The pool can hold a dead client, so the first statement fails
+ * once with a closed-connection error. Retry that one transient failure; do
+ * not retry constraint, syntax or authentication errors.
+ */
+function retryClosedConnection<T>(query: () => Promise<T>): Promise<T> {
+  return query().catch(async (err: unknown) => {
+    const message = err instanceof Error ? err.message : String(err);
+    if (!/server closed the connection unexpectedly|Connection terminated|connection error|ECONNRESET|EPIPE/i.test(message)) {
+      throw err;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    return query();
+  });
 }
 
 /** Convert `?` placeholders to `$1..$n` for Postgres. Our SQL contains no literal `?`. */
