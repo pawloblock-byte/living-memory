@@ -1,0 +1,28 @@
+services:
+  - type: web
+    name: living-memory-api
+    runtime: docker
+    plan: free
+    region: frankfurt
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: TRUST_PROXY
+        value: "1"
+      - key: CORS_ORIGINS
+        value: https://pawloblock-byte.github.io,http://localhost:5173
+      - key: SOLANA_RPC
+        value: https://api.mainnet-beta.solana.com
+      - key: TREASURY_ADDRESS
+        value: HfsGkUaCxKbgvhBfJfpr3oLrdbWTrYZnuR6x2HX5fhyS
+      - key: DATABASE_URL
+        sync: false
+      - key: MASTER_KEY
+        generateValue: true
+      - key: JWT_SECRET
+        generateValue: true
+      - key: EMBEDDING_PROVIDER
+        value: hash
