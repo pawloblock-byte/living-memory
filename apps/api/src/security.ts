@@ -75,11 +75,8 @@ export function verifyToken(token: string): TokenPayload | null {
   }
 }
 
-let lastNonceCleanup = 0;
 export function makeNonce(): string {
-  const nonce = crypto.randomBytes(24).toString('base64url');
-  if (Date.now() - lastNonceCleanup > 3600_000) lastNonceCleanup = Date.now();
-  return nonce;
+  return crypto.randomBytes(24).toString('base64url');
 }
 
 /** Verify an ed25519 wallet signature over the exact message the client signed. */
@@ -105,10 +102,19 @@ export async function verifyGoogleCredential(credential: string): Promise<Google
   try {
     const res = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(credential)}`);
     if (!res.ok) return null;
-    const data = (await res.json()) as { sub?: string; aud?: string; email?: string; name?: string };
+    const data = (await res.json()) as {
+      sub?: string;
+      aud?: string;
+      iss?: string;
+      email?: string;
+      email_verified?: string | boolean;
+      name?: string;
+    };
     if (!data.sub) return null;
     const clientId = process.env.GOOGLE_CLIENT_ID;
     if (clientId && data.aud !== clientId) return null;
+    if (data.iss && !['accounts.google.com', 'https://accounts.google.com'].includes(data.iss)) return null;
+    if (data.email_verified === 'false' || data.email_verified === false) return null;
     return { sub: data.sub, email: data.email, name: data.name };
   } catch {
     return null;

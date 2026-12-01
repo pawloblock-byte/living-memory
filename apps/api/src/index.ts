@@ -1,11 +1,12 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import bs58 from 'bs58';
 import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify';
+import compress from '@fastify/compress';
 import cors from '@fastify/cors';
 import helmet from '@fastify/helmet';
 import rateLimit from '@fastify/rate-limit';
-import { LivingMemoryEngine, type Embedder } from '@living-memory/memory-engine';
+import { Counter, Gauge, Histogram, Registry, collectDefaultMetrics } from 'prom-client';
 import type { Agent, MemoryNetwork, MemoryType } from '@living-memory/shared-types';
 import { createAdapter, summarizeEpisodes, type ProviderId } from '@living-memory/llm-adapters';
 import {
@@ -24,7 +25,6 @@ import {
   createPaymentIntentRow,
   createTeam,
   createUserSnapshot,
-  DbStateStore,
   consumeNonceRow,
   createDriver,
   createNonceRow,
@@ -56,6 +56,7 @@ import {
   setUserKey,
   shareAgent,
   unshareAgent,
+  upsertAgentOwner,
   upsertUser,
   type Driver,
   type StoredUser,
@@ -70,9 +71,10 @@ import {
   verifyToken,
   verifyWalletSignature,
 } from './security.js';
+import { EngineHub, type ConfiguredEmbedder } from './engines.js';
 
 const PORT = Number(process.env.PORT || 8787);
-const TREASURY = process.env.TREASURY_ADDRESS || 'HfsGkUaCxKbgvhBfJfpr3oLrdbWTrYZnuR6x2HX5fhyS';
+const TREASURY = (process.env.TREASURY_ADDRESS || 'HfsGkUaCxKbgvhBfJfpr3oLrdbWTrYZnuR6x2HX5fhyS').trim().replace(/^['"]|['"]$/g, '');
 const RPC = process.env.SOLANA_RPC || 'https://api.mainnet-beta.solana.com';
 const PLAN = {
   ...PRO_PLAN,
@@ -145,9 +147,53 @@ const PUBLIC_PLANS = [
 ] as const;
 
 let driver: Driver;
-let engine: LivingMemoryEngine;
-type ConfiguredEmbedder = Embedder & { provider: string; model: string };
+let hub: EngineHub;
 let configuredEmbedder: ConfiguredEmbedder | null = null;
+
+const MAX_MEMORY_CHARS = Number(process.env.MAX_MEMORY_CHARS || 64_000);
+const MAX_QUERY_CHARS = Number(process.env.MAX_QUERY_CHARS || 4_000);
+const MAX_CHAT_CHARS = Number(process.env.MAX_CHAT_CHARS || 32_000);
+const MAX_TAGS = Number(process.env.MAX_TAGS || 32);
+const MAX_TAG_CHARS = Number(process.env.MAX_TAG_CHARS || 64);
+const MAX_AGENTS_PER_USER = Number(process.env.MAX_AGENTS_PER_USER || 3);
+const MAX_MEMORIES_PER_AGENT = Number(process.env.MAX_MEMORIES_PER_AGENT || 100_000);
+const MAX_SNAPSHOT_BYTES = Number(process.env.MAX_SNAPSHOT_BYTES || 8 * 1024 * 1024);
+const MAX_TEAMS_PER_USER = Number(process.env.MAX_TEAMS_PER_USER || 5);
+const MAX_TEAM_MEMBERS = Number(process.env.MAX_TEAM_MEMBERS || 50);
+const SOL_PRICE_TTL_MS = Number(process.env.SOL_PRICE_TTL_MS || 60_000);
+const RPC_TIMEOUT_MS = Number(process.env.SOLANA_RPC_TIMEOUT_MS || 8_000);
+const RPC_FALLBACK = process.env.SOLANA_RPC_FALLBACK || '';
+const TRUST_PROXY = (() => {
+  const raw = process.env.TRUST_PROXY;
+  if (!raw) return false;
+  if (raw === 'true' || raw === '1') return true;
+  if (/^\d+$/.test(raw)) return Number(raw);
+  return raw;
+})();
+
+const registry = new Registry();
+collectDefaultMetrics({ register: registry, prefix: 'living_memory_' });
+const httpRequests = new Counter({
+  name: 'living_memory_http_requests_total',
+  help: 'HTTP requests by method, route and status',
+  labelNames: ['method', 'route', 'status'],
+  registers: [registry],
+});
+const httpDuration = new Histogram({
+  name: 'living_memory_http_request_duration_seconds',
+  help: 'HTTP request duration',
+  labelNames: ['method', 'route', 'status'],
+  buckets: [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10],
+  registers: [registry],
+});
+const engineShards = new Gauge({
+  name: 'living_memory_engine_shards',
+  help: 'In-process per-user engine shards',
+  registers: [registry],
+});
+
+const userCache = new Map<string, { user: StoredUser; expires: number }>();
+const USER_CACHE_MS = Number(process.env.USER_CACHE_MS || 15_000);
 
 async function requireUser(req: FastifyRequest, reply: FastifyReply): Promise<StoredUser | null> {
   const header = req.headers.authorization;
@@ -160,27 +206,49 @@ async function requireUser(req: FastifyRequest, reply: FastifyReply): Promise<St
     reply.code(401).send({ error: 'invalid or expired token' });
     return null;
   }
+  const cached = userCache.get(payload.sub);
+  if (cached && cached.expires > Date.now()) return cached.user;
   const user = await getUser(driver, payload.sub);
   if (!user) {
     reply.code(401).send({ error: 'user not found' });
     return null;
   }
+  if (userCache.size > 10_000) userCache.clear();
+  userCache.set(payload.sub, { user, expires: Date.now() + USER_CACHE_MS });
   return user;
 }
 
-type AgentAccess = { agent: Agent; role: TeamRole };
+type AgentAccess = { agent: Agent; role: TeamRole; engine: Awaited<ReturnType<EngineHub['forUser']>> };
 
 async function agentAccess(user: StoredUser, agentId: string): Promise<AgentAccess | null> {
-  const agent = engine.getAgent(agentId);
-  if (!agent) return null;
-  if (agent.userId === user.id) return { agent, role: 'owner' };
+  const engine = await hub.forAgent(agentId);
+  const agent = engine?.getAgent(agentId);
+  if (!engine || !agent) return null;
+  if (agent.userId === user.id) return { agent, role: 'owner', engine };
   const role = await getSharedAgentRole(driver, user.id, agentId);
-  return role ? { agent, role } : null;
+  return role ? { agent, role, engine } : null;
 }
 
 function canWrite(role: TeamRole): boolean {
   return role !== 'viewer';
 }
+
+function boundedInt(value: unknown, fallback: number, min: number, max: number): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.trunc(n)));
+}
+
+function cleanTags(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const tags = value
+    .map((tag) => String(tag).trim().toLowerCase())
+    .filter((tag) => tag.length > 0 && tag.length <= MAX_TAG_CHARS);
+  return [...new Set(tags)].slice(0, MAX_TAGS);
+}
+
+const MEMORY_TYPES: MemoryType[] = ['episodic', 'semantic', 'procedural', 'feedback'];
+const MEMORY_NETWORKS: MemoryNetwork[] = ['world', 'experience', 'observation', 'opinion'];
 
 async function requireAgent(
   user: StoredUser,
@@ -219,11 +287,15 @@ function providerOf(agent: Agent): ProviderId {
   return (['openai', 'anthropic', 'google', 'local', 'mock'].includes(p) ? p : 'mock') as ProviderId;
 }
 
-async function currentSolUsd(): Promise<number> {
+let solPriceCache = { value: 0, at: 0 };
+let solPriceInFlight: Promise<number> | null = null;
+
+async function fetchSolUsd(): Promise<number> {
   const fallback = Number(process.env.SOL_USD || PLAN.solUsdFallback) || 180;
   try {
     const res = await fetch('https://api.coingecko.com/api/v3/simple/price?ids=solana&vs_currencies=usd', {
-      signal: AbortSignal.timeout(3500),
+      signal: AbortSignal.timeout(2500),
+      headers: { accept: 'application/json' },
     });
     if (!res.ok) return fallback;
     const data = (await res.json()) as { solana?: { usd?: number } };
@@ -232,6 +304,18 @@ async function currentSolUsd(): Promise<number> {
   } catch {
     return fallback;
   }
+}
+
+async function currentSolUsd(): Promise<number> {
+  if (solPriceCache.value > 0 && Date.now() - solPriceCache.at < SOL_PRICE_TTL_MS) return solPriceCache.value;
+  if (!solPriceInFlight) {
+    solPriceInFlight = fetchSolUsd().finally(() => {
+      solPriceInFlight = null;
+    });
+  }
+  const value = await solPriceInFlight;
+  if (value > 0) solPriceCache = { value, at: Date.now() };
+  return value;
 }
 
 async function adapterFor(user: StoredUser, agent: Agent, model?: string) {
@@ -331,28 +415,73 @@ async function buildServer() {
   if (process.env.NODE_ENV === 'production') {
     const missing = ['JWT_SECRET', 'MASTER_KEY'].filter((k) => !process.env[k]);
     if (missing.length) throw new Error(`refusing to start in production without: ${missing.join(', ')}`);
+    if ((process.env.JWT_SECRET ?? '').length < 32) throw new Error('JWT_SECRET must be at least 32 characters in production');
+    if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(TREASURY.trim())) throw new Error('TREASURY_ADDRESS is not a valid Solana address');
   }
 
   driver = await createDriver();
   await initSchema(driver);
-  engine = await new LivingMemoryEngine(new DbStateStore(driver)).init();
   configuredEmbedder = makeConfiguredEmbedder();
-  if (configuredEmbedder) engine.setEmbedder(configuredEmbedder);
+  hub = new EngineHub(driver, configuredEmbedder, {
+    maxShards: Number(process.env.ENGINE_MAX_SHARDS || 5000),
+    idleEvictMs: Number(process.env.ENGINE_IDLE_EVICT_MS || 10 * 60_000),
+  });
+  await hub.init();
 
   const app = Fastify({
-    logger: true,
-    bodyLimit: 1024 * 1024,
+    logger: {
+      level: process.env.LOG_LEVEL || (process.env.NODE_ENV === 'production' ? 'warn' : 'info'),
+      redact: [
+        'req.headers.authorization',
+        'req.headers.cookie',
+        'req.headers["x-api-key"]',
+        'res.headers["set-cookie"]',
+      ],
+      serializers: {
+        req(req) {
+          return { method: req.method, url: req.url, host: req.headers.host, remoteAddress: req.ip, requestId: req.id };
+        },
+        res(res) {
+          return { statusCode: res.statusCode };
+        },
+      },
+    },
+    genReqId: (req) => {
+      const incoming = req.headers['x-request-id'];
+      return typeof incoming === 'string' && incoming.length > 0 && incoming.length <= 128 ? incoming : randomUUID();
+    },
+    requestIdHeader: 'x-request-id',
+    requestIdLogLabel: 'requestId',
+    bodyLimit: Number(process.env.BODY_LIMIT_BYTES || 1024 * 1024),
     connectionTimeout: 30_000,
-    trustProxy: process.env.TRUST_PROXY === '1',
+    keepAliveTimeout: Number(process.env.KEEP_ALIVE_TIMEOUT_MS || 72_000),
+    maxRequestsPerSocket: 0,
+    requestTimeout: Number(process.env.REQUEST_TIMEOUT_MS || 60_000),
+    trustProxy: TRUST_PROXY as never,
+    disableRequestLogging: process.env.LOG_REQUESTS !== '1',
   });
 
+  await app.register(compress, { global: true, threshold: 1024, encodings: ['gzip', 'deflate'] });
   await app.register(helmet, {
     contentSecurityPolicy: false,
     crossOriginResourcePolicy: { policy: 'cross-origin' },
     referrerPolicy: { policy: 'no-referrer' },
   });
 
-  await app.register(rateLimit, { max: 300, timeWindow: '1 minute' });
+  await app.register(rateLimit, {
+    max: Number(process.env.RATE_LIMIT_MAX || 600),
+    timeWindow: process.env.RATE_LIMIT_WINDOW || '1 minute',
+    keyGenerator: (req) => {
+      const auth = req.headers.authorization;
+      // Per-account buckets when authenticated, per-IP otherwise. Hash the
+      // token so the limiter never keeps a usable credential in memory.
+      if (auth?.startsWith('Bearer ')) {
+        return 'u:' + createHash('sha256').update(auth.slice(7)).digest('base64url');
+      }
+      return 'ip:' + req.ip;
+    },
+    allowList: (req) => ['/health', '/live', '/ready', '/metrics'].includes(req.url.split('?')[0] ?? ''),
+  });
 
   const allowedOrigins = (process.env.CORS_ORIGINS || '')
     .split(',')
@@ -362,26 +491,76 @@ async function buildServer() {
     // In production an explicit allowlist is required; same-origin otherwise.
     origin: allowedOrigins.length ? allowedOrigins : process.env.NODE_ENV === 'production' ? false : true,
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['content-type', 'authorization', 'x-request-id'],
+    credentials: false,
     maxAge: 86400,
   });
 
-  app.setErrorHandler((err, _req, reply) => {
-    const e = err as { statusCode?: number; message?: string };
-    const status = e.statusCode ?? 500;
-    app.log.error(err);
-    const message = status >= 500 && process.env.NODE_ENV === 'production' ? 'internal error' : e.message ?? 'internal error';
-    reply.code(status).send({ error: message });
+  app.addHook('onRequest', async (req) => {
+    (req as FastifyRequest & { startNs?: bigint }).startNs = process.hrtime.bigint();
+  });
+  app.addHook('onResponse', async (req, reply) => {
+    const start = (req as FastifyRequest & { startNs?: bigint }).startNs;
+    const route = req.routeOptions?.url ?? 'unknown';
+    const labels = { method: req.method, route, status: String(reply.statusCode) };
+    httpRequests.inc(labels);
+    if (start) httpDuration.observe(labels, Number(process.hrtime.bigint() - start) / 1e9);
+    engineShards.set(hub.size());
   });
 
-  app.get('/health', async () => ({
+  app.setErrorHandler((err, req, reply) => {
+    const status = (err as { statusCode?: number }).statusCode ?? 500;
+    const detail = {
+      requestId: req.id,
+      method: req.method,
+      url: req.url,
+      status,
+      err,
+    };
+    if (status >= 500) app.log.error(detail, 'request failed');
+    else app.log.warn(detail, 'request rejected');
+    if (reply.sent) return;
+    const message = status >= 500 && process.env.NODE_ENV === 'production' ? 'internal error' : (err as Error).message || 'internal error';
+    reply.code(status).send({ error: message, requestId: req.id });
+  });
+
+  app.setNotFoundHandler((req, reply) => {
+    reply.code(404).send({ error: 'not found', requestId: req.id });
+  });
+
+  app.get('/health', { config: { rateLimit: false } }, async () => ({
     ok: true,
     service: 'living-memory-api',
-    version: '0.1.0',
+    version: process.env.APP_VERSION || '0.1.0',
     db: driver.kind,
-    agents: engine.listAgents().length,
     network: PLAN.network,
+    uptimeSeconds: Math.round(process.uptime()),
+    shards: hub.size(),
     time: new Date().toISOString(),
   }));
+
+  app.get('/live', { config: { rateLimit: false } }, async () => ({ ok: true }));
+
+  app.get('/ready', { config: { rateLimit: false } }, async (req, reply) => {
+    try {
+      await driver.all('SELECT 1');
+      return { ok: true, db: driver.kind, shards: hub.size() };
+    } catch (err) {
+      req.log.error({ err: err instanceof Error ? err.message : String(err) }, 'readiness check failed');
+      return reply.code(503).send({ ok: false, db: driver.kind });
+    }
+  });
+
+  app.get('/metrics', { config: { rateLimit: false } }, async (req, reply) => {
+    const token = process.env.METRICS_TOKEN;
+    if (token) {
+      if (req.headers.authorization !== `Bearer ${token}`) return reply.code(401).send({ error: 'unauthorized' });
+    } else if (process.env.NODE_ENV === 'production' && process.env.METRICS_PUBLIC !== '1') {
+      return reply.code(404).send({ error: 'not found' });
+    }
+    reply.header('content-type', registry.contentType);
+    return registry.metrics();
+  });
 
   /* ----------------------------- Auth ----------------------------- */
 
@@ -433,7 +612,8 @@ async function buildServer() {
     const user = await requireUser(req, reply);
     if (!user) return;
     const { encrypted_llm_key, ...safe } = user;
-    return { user: safe, hasLlmKey: !!encrypted_llm_key, agents: engine.listAgents(user.id) };
+    const userEngine = await hub.forUser(user.id);
+    return { user: safe, hasLlmKey: !!encrypted_llm_key, agents: userEngine.listAgents(user.id) };
   });
 
   /* ----------------------------- Agents --------------------------- */
@@ -442,19 +622,21 @@ async function buildServer() {
     const user = await requireUser(req, reply);
     if (!user) return;
     const sub = await currentSubscription(user);
-    const access = evaluateAccess(sub, Date.now(), PLAN);
-    const limit = access.hasAccess ? 3 : 1;
-    if (engine.listAgents(user.id).length >= limit) {
+    const planAccess = evaluateAccess(sub, Date.now(), PLAN);
+    const limit = Math.min(planAccess.hasAccess ? 3 : 1, MAX_AGENTS_PER_USER);
+    const userEngine = await hub.forUser(user.id);
+    if (userEngine.listAgents(user.id).length >= limit) {
       return reply.code(402).send({
-        error: `agent limit reached (${limit}); ${access.hasAccess ? 'renew Pro' : 'subscribe to Pro'} to add more`,
+        error: `agent limit reached (${limit}); ${planAccess.hasAccess ? 'renew Pro' : 'subscribe to Pro'} to add more`,
       });
     }
     const { name, provider } = (req.body ?? {}) as { name?: string; provider?: string };
-    const agent = await engine.ensureAgent({
+    const agent = await userEngine.ensureAgent({
       userId: user.id,
       name: name || 'Living Agent',
       modelProvider: provider || 'mock',
     });
+    await upsertAgentOwner(driver, agent.id, user.id);
     return { agent };
   });
 
@@ -467,10 +649,17 @@ async function buildServer() {
       const current = roles.get(row.agentId);
       roles.set(row.agentId, current ? (bestRole([current, row.role]) ?? row.role) : row.role);
     }
-    const sharedAgents = [...roles.entries()]
-      .map(([agentId, role]) => ({ agent: engine.getAgent(agentId), role }))
-      .filter((entry): entry is { agent: Agent; role: TeamRole } => !!entry.agent);
-    return { agents: engine.listAgents(user.id), sharedAgents };
+    const sharedAgents = (
+      await Promise.all(
+        [...roles.entries()].map(async ([agentId, role]) => {
+          const ownerEngine = await hub.forAgent(agentId);
+          const agent = ownerEngine?.getAgent(agentId);
+          return agent ? { agent, role } : null;
+        }),
+      )
+    ).filter((entry): entry is { agent: Agent; role: TeamRole } => !!entry);
+    const userEngine = await hub.forUser(user.id);
+    return { agents: userEngine.listAgents(user.id), sharedAgents };
   });
 
   app.get('/agents/:agentId', async (req, reply) => {
@@ -480,7 +669,7 @@ async function buildServer() {
     const access = await requireAgent(user, reply, agentId);
     if (!access) return;
     const agent = access.agent;
-    return { agent, stats: engine.stats(agentId) };
+    return { agent, stats: access.engine.stats(agentId) };
   });
 
   app.put('/agents/:agentId', async (req, reply) => {
@@ -490,7 +679,7 @@ async function buildServer() {
     const access = await requireAgent(user, reply, agentId, true);
     if (!access) return;
     const { name, provider } = (req.body ?? {}) as { name?: string; provider?: string };
-    const agent = await engine.ensureAgent({ id: agentId, userId: access.agent.userId, name, modelProvider: provider });
+    const agent = await access.engine.ensureAgent({ id: agentId, userId: access.agent.userId, name, modelProvider: provider });
     return { agent };
   });
 
@@ -498,7 +687,8 @@ async function buildServer() {
     const user = await requireUser(req, reply);
     if (!user) return;
     const { agentId } = req.params as { agentId: string };
-    if (!(await requireAgent(user, reply, agentId, true))) return;
+    const access = await requireAgent(user, reply, agentId, true);
+    if (!access) return;
     const { apiKey } = (req.body ?? {}) as { apiKey?: string };
     if (!apiKey || apiKey.length < 8) return reply.code(400).send({ error: 'apiKey is required' });
     await setUserKey(driver, user.id, encryptSecret(apiKey));
@@ -509,7 +699,8 @@ async function buildServer() {
     const user = await requireUser(req, reply);
     if (!user) return;
     const { agentId } = req.params as { agentId: string };
-    if (!(await requireAgent(user, reply, agentId, true))) return;
+    const access = await requireAgent(user, reply, agentId, true);
+    if (!access) return;
     await setUserKey(driver, user.id, null);
     return { ok: true };
   });
@@ -520,51 +711,64 @@ async function buildServer() {
     const user = await requireUser(req, reply);
     if (!user) return;
     const { agentId } = req.params as { agentId: string };
-    if (!(await requireAgent(user, reply, agentId))) return;
+    const access = await requireAgent(user, reply, agentId);
+    if (!access) return;
     const q = req.query as {
       query?: string; limit?: string; type?: MemoryType; network?: MemoryNetwork;
       status?: 'active' | 'trash' | 'superseded' | 'all'; offset?: string;
     };
-    if (q.query) {
-      const hits = await engine.recall({
+    if (q.query && q.query.trim()) {
+      const query = q.query.trim().slice(0, MAX_QUERY_CHARS);
+      const hits = await access.engine.recall({
         agentId,
-        query: q.query,
-        limit: q.limit ? Number(q.limit) : 8,
-        types: q.type ? [q.type] : undefined,
-        networks: q.network ? [q.network] : undefined,
+        query,
+        limit: boundedInt(q.limit, 8, 1, 50),
+        types: q.type && MEMORY_TYPES.includes(q.type) ? [q.type] : undefined,
+        networks: q.network && MEMORY_NETWORKS.includes(q.network) ? [q.network] : undefined,
       });
       return { hits: hits.map((h) => ({ memory: h.memory, score: h.score, parts: h.parts })) };
     }
-    return engine.listMemories({
+    return access.engine.listMemories({
       agentId,
-      type: q.type,
-      network: q.network,
+      type: q.type && MEMORY_TYPES.includes(q.type) ? q.type : undefined,
+      network: q.network && MEMORY_NETWORKS.includes(q.network) ? q.network : undefined,
       status: q.status ?? 'active',
-      limit: q.limit ? Number(q.limit) : 100,
-      offset: q.offset ? Number(q.offset) : 0,
+      limit: boundedInt(q.limit, 100, 1, 200),
+      offset: boundedInt(q.offset, 0, 0, 1_000_000),
     });
   });
 
-  app.post('/agents/:agentId/memory', async (req, reply) => {
+  app.post('/agents/:agentId/memory', { config: { rateLimit: { max: Number(process.env.MEMORY_WRITE_RPM || 120), timeWindow: '1 minute' } } }, async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
     const { agentId } = req.params as { agentId: string };
-    if (!(await requireAgent(user, reply, agentId, true))) return;
+    const access = await requireAgent(user, reply, agentId, true);
+    if (!access) return;
     const body = (req.body ?? {}) as Record<string, unknown>;
-    if (!body.content) return reply.code(400).send({ error: 'content is required' });
-    const result = await engine.retain({
+    const content = typeof body.content === 'string' ? body.content.trim() : '';
+    if (!content) return reply.code(400).send({ error: 'content is required' });
+    if (content.length > MAX_MEMORY_CHARS) {
+      return reply.code(413).send({ error: `content exceeds ${MAX_MEMORY_CHARS} characters` });
+    }
+    if (body.metadata && JSON.stringify(body.metadata).length > 16_000) {
+      return reply.code(413).send({ error: 'metadata is too large' });
+    }
+    if (access.engine.stats(agentId).total >= MAX_MEMORIES_PER_AGENT) {
+      return reply.code(429).send({ error: `memory limit reached (${MAX_MEMORIES_PER_AGENT})` });
+    }
+    const result = await access.engine.retain({
       agentId,
-      type: (body.type as MemoryType) || 'semantic',
-      network: (body.network as MemoryNetwork) || 'world',
-      content: String(body.content),
-      importance: body.importance as number | undefined,
-      confidence: body.confidence as number | undefined,
-      tags: body.tags as string[] | undefined,
-      pinned: body.pinned as boolean | undefined,
-      subject: body.subject as string | undefined,
-      supersedes: body.supersedes as string | undefined,
-      sessionId: body.sessionId as string | undefined,
-      projectId: body.projectId as string | undefined,
+      type: MEMORY_TYPES.includes(body.type as MemoryType) ? (body.type as MemoryType) : 'semantic',
+      network: MEMORY_NETWORKS.includes(body.network as MemoryNetwork) ? (body.network as MemoryNetwork) : 'world',
+      content,
+      importance: body.importance === undefined ? undefined : boundedInt(Number(body.importance) * 1000, 500, 0, 1000) / 1000,
+      confidence: body.confidence === undefined ? undefined : boundedInt(Number(body.confidence) * 1000, 700, 0, 1000) / 1000,
+      tags: cleanTags(body.tags),
+      pinned: body.pinned === true,
+      subject: typeof body.subject === 'string' ? body.subject.slice(0, 200) : undefined,
+      supersedes: typeof body.supersedes === 'string' ? body.supersedes.slice(0, 100) : undefined,
+      sessionId: typeof body.sessionId === 'string' ? body.sessionId.slice(0, 100) : undefined,
+      projectId: typeof body.projectId === 'string' ? body.projectId.slice(0, 100) : undefined,
       metadata: body.metadata as Record<string, unknown> | undefined,
     });
     return result;
@@ -574,28 +778,30 @@ async function buildServer() {
     const user = await requireUser(req, reply);
     if (!user) return;
     const { agentId, id } = req.params as { agentId: string; id: string };
-    if (!(await requireAgent(user, reply, agentId))) return;
-    const memory = engine.getMemory(agentId, id);
+    const access = await requireAgent(user, reply, agentId);
+    if (!access) return;
+    const memory = access.engine.getMemory(agentId, id);
     if (!memory) return reply.code(404).send({ error: 'memory not found' });
-    return { memory, links: engine.getLinks(agentId, id) };
+    return { memory, links: access.engine.getLinks(agentId, id) };
   });
 
   app.post('/agents/:agentId/memory/:id/:action', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
     const { agentId, id, action } = req.params as { agentId: string; id: string; action: string };
-    if (!(await requireAgent(user, reply, agentId, true))) return;
+    const access = await requireAgent(user, reply, agentId, true);
+    if (!access) return;
     switch (action) {
       case 'pin': {
         const { pinned } = (req.body ?? {}) as { pinned?: boolean };
-        return { memory: await engine.pin(agentId, id, pinned ?? true) };
+        return { memory: await access.engine.pin(agentId, id, pinned ?? true) };
       }
       case 'trash':
-        return { ok: await engine.trashMemory(agentId, id) };
+        return { ok: await access.engine.trashMemory(agentId, id) };
       case 'restore':
-        return { ok: await engine.restoreMemory(agentId, id) };
+        return { ok: await access.engine.restoreMemory(agentId, id) };
       case 'purge':
-        return { ok: await engine.purgeMemory(agentId, id) };
+        return { ok: await access.engine.purgeMemory(agentId, id) };
       default:
         return reply.code(400).send({ error: 'unknown action' });
     }
@@ -605,43 +811,48 @@ async function buildServer() {
     const user = await requireUser(req, reply);
     if (!user) return;
     const { agentId, id } = req.params as { agentId: string; id: string };
-    if (!(await requireAgent(user, reply, agentId, true))) return;
-    return { ok: await engine.purgeMemory(agentId, id) };
+    const access = await requireAgent(user, reply, agentId, true);
+    if (!access) return;
+    return { ok: await access.engine.purgeMemory(agentId, id) };
   });
 
   app.get('/agents/:agentId/stats', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
     const { agentId } = req.params as { agentId: string };
-    if (!(await requireAgent(user, reply, agentId))) return;
-    return { stats: engine.stats(agentId), config: engine.getConfig() };
+    const access = await requireAgent(user, reply, agentId);
+    if (!access) return;
+    return { stats: access.engine.stats(agentId), config: access.engine.getConfig() };
   });
 
   app.get('/agents/:agentId/context', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
     const { agentId } = req.params as { agentId: string };
-    if (!(await requireAgent(user, reply, agentId))) return;
+    const access = await requireAgent(user, reply, agentId);
+    if (!access) return;
     const { query, limit } = req.query as { query?: string; limit?: string };
-    return { context: await engine.buildContext(agentId, query ?? '', limit ? Number(limit) : 8) };
+    return { context: await access.engine.buildContext(agentId, query ?? '', limit ? Number(limit) : 8) };
   });
 
   app.get('/agents/:agentId/resume', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
     const { agentId } = req.params as { agentId: string };
-    if (!(await requireAgent(user, reply, agentId))) return;
-    return { resume: await engine.resume(agentId) };
+    const access = await requireAgent(user, reply, agentId);
+    if (!access) return;
+    return { resume: await access.engine.resume(agentId) };
   });
 
   app.get('/agents/:agentId/export', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
     const { agentId } = req.params as { agentId: string };
-    if (!(await requireAgent(user, reply, agentId))) return;
+    const access = await requireAgent(user, reply, agentId);
+    if (!access) return;
     reply.header('content-type', 'application/json');
     reply.header('content-disposition', `attachment; filename="living-memory-${agentId}.json"`);
-    return engine.exportAgent(agentId);
+    return access.engine.exportAgent(agentId);
   });
 
   /* -------------------------- Maintenance ------------------------- */
@@ -650,8 +861,9 @@ async function buildServer() {
     const user = await requireUser(req, reply);
     if (!user) return;
     const { agentId } = req.params as { agentId: string };
-    if (!(await requireAgent(user, reply, agentId, true))) return;
-    return { logs: await engine.runMaintenance(agentId) };
+    const access = await requireAgent(user, reply, agentId, true);
+    if (!access) return;
+    return { logs: await access.engine.runMaintenance(agentId) };
   });
 
   app.post('/agents/:agentId/maintenance/reflect', async (req, reply) => {
@@ -662,7 +874,7 @@ async function buildServer() {
     if (!access) return;
     const agent = access.agent;
     const adapter = await adapterFor(user, agent);
-    const memory = await engine.reflect(agentId, {
+    const memory = await access.engine.reflect(agentId, {
       force: true,
       summarizer: async ({ episodes }) => summarizeEpisodes(adapter, episodes),
     });
@@ -673,8 +885,9 @@ async function buildServer() {
     const user = await requireUser(req, reply);
     if (!user) return;
     const { agentId } = req.params as { agentId: string };
-    if (!(await requireAgent(user, reply, agentId))) return;
-    return { logs: engine.maintenanceLogs(agentId, 100) };
+    const access = await requireAgent(user, reply, agentId);
+    if (!access) return;
+    return { logs: access.engine.maintenanceLogs(agentId, 100) };
   });
 
   /* --------------------- Projects & sessions ---------------------- */
@@ -683,18 +896,20 @@ async function buildServer() {
     const user = await requireUser(req, reply);
     if (!user) return;
     const { agentId } = req.params as { agentId: string };
-    if (!(await requireAgent(user, reply, agentId))) return;
-    return { projects: engine.listProjects(agentId) };
+    const access = await requireAgent(user, reply, agentId);
+    if (!access) return;
+    return { projects: access.engine.listProjects(agentId) };
   });
 
   app.post('/agents/:agentId/projects', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
     const { agentId } = req.params as { agentId: string };
-    if (!(await requireAgent(user, reply, agentId, true))) return;
+    const access = await requireAgent(user, reply, agentId, true);
+    if (!access) return;
     const body = (req.body ?? {}) as { id?: string; name?: string; status?: 'active' | 'paused' | 'done'; currentState?: Record<string, unknown> };
     if (!body.name) return reply.code(400).send({ error: 'name is required' });
-    const project = await engine.upsertProject(agentId, {
+    const project = await access.engine.upsertProject(agentId, {
       id: body.id,
       name: body.name,
       status: body.status,
@@ -707,19 +922,21 @@ async function buildServer() {
     const user = await requireUser(req, reply);
     if (!user) return;
     const { agentId, id } = req.params as { agentId: string; id: string };
-    if (!(await requireAgent(user, reply, agentId))) return;
-    const project = engine.getProject(agentId, id);
+    const access = await requireAgent(user, reply, agentId);
+    if (!access) return;
+    const project = access.engine.getProject(agentId, id);
     if (!project) return reply.code(404).send({ error: 'project not found' });
     const query = `${project.name} ${project.currentState.nextStep ?? ''} ${project.currentState.lastTask ?? ''}`;
-    return { project, context: await engine.buildContext(agentId, query, 10) };
+    return { project, context: await access.engine.buildContext(agentId, query, 10) };
   });
 
   app.get('/agents/:agentId/sessions', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
     const { agentId } = req.params as { agentId: string };
-    if (!(await requireAgent(user, reply, agentId))) return;
-    return { sessions: engine.listSessions(agentId) };
+    const access = await requireAgent(user, reply, agentId);
+    if (!access) return;
+    return { sessions: access.engine.listSessions(agentId) };
   });
 
   app.post('/agents/:agentId/sessions', async (req, reply) => {
@@ -730,23 +947,24 @@ async function buildServer() {
     if (!access) return;
     const agent = access.agent;
     const { modelProvider } = (req.body ?? {}) as { modelProvider?: string };
-    return { session: await engine.startSession(agentId, modelProvider ?? agent.modelProvider) };
+    return { session: await access.engine.startSession(agentId, modelProvider ?? agent.modelProvider) };
   });
 
   app.post('/agents/:agentId/sessions/:id/end', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
     const { agentId, id } = req.params as { agentId: string; id: string };
-    if (!(await requireAgent(user, reply, agentId, true))) return;
+    const access = await requireAgent(user, reply, agentId, true);
+    if (!access) return;
     const { summary } = (req.body ?? {}) as { summary?: string };
-    const session = await engine.endSession(agentId, id, summary);
+    const session = await access.engine.endSession(agentId, id, summary);
     if (!session) return reply.code(404).send({ error: 'session not found' });
     return { session };
   });
 
   /* ------------------------------ Chat ---------------------------- */
 
-  app.post('/agents/:agentId/chat', async (req, reply) => {
+  app.post('/agents/:agentId/chat', { config: { rateLimit: { max: Number(process.env.CHAT_RPM || 30), timeWindow: '1 minute' } } }, async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
     const { agentId } = req.params as { agentId: string };
@@ -754,13 +972,16 @@ async function buildServer() {
     if (!access) return;
     const agent = access.agent;
     const { message, sessionId: providedSession, model } = (req.body ?? {}) as { message?: string; sessionId?: string; model?: string };
-    if (!message) return reply.code(400).send({ error: 'message is required' });
+    if (!message || !message.trim()) return reply.code(400).send({ error: 'message is required' });
+    if (message.length > MAX_CHAT_CHARS) {
+      return reply.code(413).send({ error: `message exceeds ${MAX_CHAT_CHARS} characters` });
+    }
 
-    let sessionId = providedSession;
-    if (!sessionId) sessionId = (await engine.startSession(agentId, agent.modelProvider)).id;
-    await engine.bumpSession(agentId, sessionId);
+    let sessionId = providedSession?.slice(0, 100);
+    if (!sessionId) sessionId = (await access.engine.startSession(agentId, agent.modelProvider)).id;
+    await access.engine.bumpSession(agentId, sessionId);
 
-    const context = await engine.buildContext(agentId, message, 10);
+    const context = await access.engine.buildContext(agentId, message, 10);
     const adapter = await adapterFor(user, agent, model);
     const result = await adapter.chat([
       {
@@ -771,7 +992,7 @@ async function buildServer() {
       },
       { role: 'user', content: message },
     ]);
-    await engine.retain({
+    await access.engine.retain({
       agentId,
       type: 'episodic',
       network: 'experience',
@@ -835,7 +1056,8 @@ async function buildServer() {
         minBlockTimeMs: Number(intent.created_at) - 5 * 60_000,
         maxAgeMs: 2 * 3600_000,
         commitment: 'finalized',
-        rpcUrl: PLAN.rpcUrl,
+        rpcUrl: [PLAN.rpcUrl, RPC_FALLBACK].filter(Boolean).join(','),
+        timeoutMs: RPC_TIMEOUT_MS,
       });
       if (verified.ok) break;
       if (!/not found|not finalized/i.test(verified.reason)) break;
@@ -996,7 +1218,8 @@ async function buildServer() {
     if (!user) return;
     if (!(await hasCloudAccess(user))) return reply.code(402).send({ error: 'real embeddings require an active Pro plan' });
     if (!configuredEmbedder) return reply.code(503).send({ error: 'no embedding provider configured; set EMBEDDING_PROVIDER and its API key' });
-    const updated = await engine.reembedUser(user.id);
+    const userEngine = await hub.forUser(user.id);
+    const updated = await userEngine.reembedUser(user.id);
     return { ok: true, updated, provider: configuredEmbedder.provider, model: configuredEmbedder.model };
   });
 
@@ -1011,7 +1234,8 @@ async function buildServer() {
     if (!user) return;
     reply.header('content-type', 'application/json');
     reply.header('content-disposition', `attachment; filename="living-memory-${user.id}.json"`);
-    return engine.exportUser(user.id);
+    const userEngine = await hub.forUser(user.id);
+    return userEngine.exportUser(user.id);
   });
 
   app.get('/sync/snapshots', async (req, reply) => {
@@ -1020,13 +1244,16 @@ async function buildServer() {
     return { snapshots: await listUserSnapshots(driver, user.id, 30) };
   });
 
-  app.post('/sync/snapshots', { bodyLimit: 10 * 1024 * 1024 }, async (req, reply) => {
+  app.post('/sync/snapshots', { bodyLimit: MAX_SNAPSHOT_BYTES + 1024 * 1024 }, async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
     if (!(await hasCloudAccess(user))) return reply.code(402).send({ error: 'cloud sync requires an active Pro plan' });
     const { reason, data: uploaded } = (req.body ?? {}) as { reason?: string; data?: unknown };
-    let data = typeof uploaded === 'string' ? uploaded : engine.exportUser(user.id);
-    if (Buffer.byteLength(data) > 8 * 1024 * 1024) return reply.code(413).send({ error: 'snapshot is too large (max 8 MB)' });
+    const userEngine = await hub.forUser(user.id);
+    let data = typeof uploaded === 'string' ? uploaded : userEngine.exportUser(user.id);
+    if (Buffer.byteLength(data) > MAX_SNAPSHOT_BYTES) {
+      return reply.code(413).send({ error: `snapshot is too large (max ${Math.round(MAX_SNAPSHOT_BYTES / 1024 / 1024)} MB)` });
+    }
     try {
       const parsed = JSON.parse(data) as unknown;
       if (!parsed || typeof parsed !== 'object') throw new Error('not an object');
@@ -1047,7 +1274,8 @@ async function buildServer() {
     });
     await pruneUserSnapshots(driver, user.id, 30);
     // Make uploaded local agents available to MCP and team sharing on the server.
-    await engine.importUserState(plaintext, user.id);
+    await userEngine.importUserState(plaintext, user.id);
+    await hub.registerAgents(user.id, userEngine.listAgents(user.id));
     return { snapshot: { id, size: Buffer.byteLength(data), reason: reason ?? null, createdAt: now } };
   });
 
@@ -1099,7 +1327,9 @@ async function buildServer() {
     const { id } = req.params as { id: string };
     const snapshot = await getUserSnapshot(driver, user.id, id);
     if (!snapshot) return reply.code(404).send({ error: 'snapshot not found' });
-    await engine.importUserState(decryptSecret(snapshot.data), user.id);
+    const userEngine = await hub.forUser(user.id);
+    await userEngine.importUserState(decryptSecret(snapshot.data), user.id);
+    await hub.registerAgents(user.id, userEngine.listAgents(user.id));
     return { ok: true, restoredAt: Date.now() };
   });
 
@@ -1116,6 +1346,10 @@ async function buildServer() {
     if (!user) return;
     const { name } = (req.body ?? {}) as { name?: string };
     if (!name || name.trim().length < 2) return reply.code(400).send({ error: 'team name is required' });
+    if (name.trim().length > 80) return reply.code(400).send({ error: 'team name is too long' });
+    if ((await listTeamsForUser(driver, user.id)).length >= MAX_TEAMS_PER_USER) {
+      return reply.code(429).send({ error: `team limit reached (${MAX_TEAMS_PER_USER})` });
+    }
     const id = randomUUID();
     const now = Date.now();
     const team = await createTeam(driver, { id, name: name.trim().slice(0, 80), ownerUserId: user.id, now });
@@ -1151,6 +1385,9 @@ async function buildServer() {
         : undefined;
     if (!target) return reply.code(404).send({ error: 'user not found' });
     if (target.id === user.id) return reply.code(400).send({ error: 'you are already a member' });
+    if ((await listTeamMembers(driver, teamId)).length >= MAX_TEAM_MEMBERS) {
+      return reply.code(429).send({ error: `team member limit reached (${MAX_TEAM_MEMBERS})` });
+    }
     await addTeamMember(driver, { teamId, userId: target.id, role, now: Date.now() });
     await recordAudit(driver, {
       id: randomUUID(),
@@ -1327,7 +1564,7 @@ async function buildServer() {
     try {
       switch (params?.name) {
         case 'living_memory_retain': {
-          const res = await engine.retain({
+          const res = await access.engine.retain({
             agentId,
             content: String(args.content ?? ''),
             type: (args.type as MemoryType) || 'semantic',
@@ -1340,19 +1577,19 @@ async function buildServer() {
           return textResult(res);
         }
         case 'living_memory_recall': {
-          const hits = await engine.recall({ agentId, query: String(args.query ?? ''), limit: Number(args.limit ?? 8) });
+          const hits = await access.engine.recall({ agentId, query: String(args.query ?? ''), limit: Number(args.limit ?? 8) });
           return textResult(hits.map((h) => ({ content: h.memory.content, type: h.memory.type, network: h.memory.network, score: Number(h.score.toFixed(4)) })));
         }
         case 'living_memory_reflect': {
-          const memory = await engine.reflect(agentId, { force: true });
+          const memory = await access.engine.reflect(agentId, { force: true });
           return textResult({ reflection: memory?.content ?? null });
         }
         case 'living_memory_resume':
-          return textResult(await engine.resume(agentId));
+          return textResult(await access.engine.resume(agentId));
         case 'living_memory_context':
-          return textResult({ context: await engine.buildContext(agentId, String(args.query ?? ''), 10) });
+          return textResult({ context: await access.engine.buildContext(agentId, String(args.query ?? ''), 10) });
         case 'living_memory_stats':
-          return textResult(engine.stats(agentId));
+          return textResult(access.engine.stats(agentId));
         default:
           return error(-32602, 'unknown tool');
       }
@@ -1386,19 +1623,35 @@ async function main() {
     if (closing) return;
     closing = true;
     app.log.info({ signal }, 'shutting down');
+    const force = setTimeout(() => {
+      app.log.error('graceful shutdown timed out; forcing exit');
+      process.exit(1);
+    }, Number(process.env.SHUTDOWN_TIMEOUT_MS || 25_000));
+    force.unref();
     try {
       await app.close();
+      await hub.flushAll();
+    } catch (err) {
+      app.log.error({ err }, 'shutdown flush failed');
     } finally {
       try {
         await driver.close();
       } catch {
         // best effort: the embedded database flushes its WAL on clean close
       }
+      clearTimeout(force);
       process.exit(0);
     }
   };
   process.on('SIGINT', () => void shutdown('SIGINT'));
   process.on('SIGTERM', () => void shutdown('SIGTERM'));
+  process.on('uncaughtException', (err) => {
+    console.error('uncaught exception', err);
+    void shutdown('uncaughtException');
+  });
+  process.on('unhandledRejection', (reason) => {
+    console.error('unhandled rejection', reason);
+  });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

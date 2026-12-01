@@ -224,6 +224,49 @@ The paid product is the API, not the static site. To enable real subscriptions:
 
 Without `VITE_API_URL` the web app runs in local demo mode and says so on the Subscription page. It never pretends a device-local activation is a server payment.
 
+## Production deployment and scale
+
+The server keeps one in-memory engine per user and persists that shard as an
+encrypted snapshot. It is designed for **one API writer per user**. The shipped
+production profile runs Postgres, one API writer, an Nginx edge and the static
+web app:
+
+```bash
+cp .env.example .env          # fill MASTER_KEY, JWT_SECRET, TREASURY_ADDRESS, CORS_ORIGINS, POSTGRES_PASSWORD
+docker compose -f deploy/docker-compose.prod.yml up -d --build
+docker compose -f deploy/docker-compose.prod.yml logs -f api
+```
+
+- `deploy/nginx.conf` uses consistent hashing on the bearer token as a safe
+  default for one device per user. Keep **one API replica** unless you add
+  user-aware sticky routing (`JWT sub`) or a shared writer; two API writers can
+  overwrite the same user shard.
+- Scale vertically first (CPU + Postgres). The engine is CPU-bound on
+  serialization/encryption per shard; per-user sharding keeps that cost bounded.
+- Tune `PG_POOL_MAX`, `ENGINE_MAX_SHARDS` and `ENGINE_IDLE_EVICT_MS` for the box.
+  Idle shards are flushed and evicted after `ENGINE_IDLE_EVICT_MS`.
+- `deploy/backup-postgres.sh` writes gzipped logical backups and prunes old ones;
+  run it from cron and copy backups off the host.
+- Health endpoints: `/live` (process), `/ready` (database), `/health` (summary).
+  `/metrics` is private unless `METRICS_PUBLIC=1` or `METRICS_TOKEN` is set.
+- Put TLS in front of the edge (Caddy, Cloudflare Tunnel, or your load balancer).
+  `TRUST_PROXY=1` is already set in the production profile.
+
+Local load baseline on this Android/PRoot device (SQLite, 20 concurrent clients,
+one agent growing to ~450 memories): ~260 recall req/s at p50 70 ms, ~50 memory
+writes/s at p50 340 ms, ~2.1k health/s. Postgres on real server hardware removes
+the SQLite event-loop block; the engine is still a single writer per shard.
+See `scripts/loadtest.mjs`:
+
+```bash
+BASE_URL=http://127.0.0.1:8787 CONCURRENCY=50 DURATION=20 node scripts/loadtest.mjs
+```
+
+**Honest scaling limit:** a single very large agent (100k memories) makes every
+full-shard snapshot expensive; keep per-agent memory counts bounded, run
+maintenance regularly, and shard by user. Incremental per-memory persistence and
+pgvector indexing are the next steps for six-figure per-agent recall volume.
+
 ## Development
 
 ```bash

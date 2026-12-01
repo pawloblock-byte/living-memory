@@ -127,8 +127,23 @@ export interface VerifyPaymentInput {
   minBlockTimeMs?: number;
   /** Server billing should use finalized; the local demo may use confirmed. */
   commitment?: 'confirmed' | 'finalized';
+  /** One URL or a comma-separated list of RPC endpoints tried in order. */
   rpcUrl?: string;
+  /** Per-request timeout for each RPC attempt. */
+  timeoutMs?: number;
   network?: PlanConfig['network'];
+}
+
+interface RpcTransaction {
+  slot: number;
+  blockTime?: number | null;
+  meta?: { err: unknown; innerInstructions?: unknown[]; preBalances: number[]; postBalances: number[] } | null;
+  transaction: {
+    message: {
+      accountKeys: { pubkey: string }[];
+      instructions?: ParsedInstruction[];
+    };
+  };
 }
 
 export interface VerifyPaymentResult {
@@ -156,86 +171,115 @@ interface ParsedInstruction {
  * replayed against a different account or a different plan.
  */
 export async function verifySolTransfer(input: VerifyPaymentInput): Promise<VerifyPaymentResult> {
-  const rpcUrl = input.rpcUrl ?? PRO_PLAN.rpcUrl;
-  try {
-    const res = await fetch(rpcUrl, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'getTransaction',
-        params: [
-          input.signature,
-          {
-            encoding: 'jsonParsed',
-            maxSupportedTransactionVersion: 0,
-            commitment: input.commitment ?? 'confirmed',
-          },
-        ],
-      }),
-    });
-    const json = (await res.json()) as {
-      result?: {
-        slot: number;
-        blockTime?: number | null;
-        meta?: { err: unknown; innerInstructions?: unknown[]; preBalances: number[]; postBalances: number[] };
-        transaction: {
-          message: {
-            accountKeys: { pubkey: string }[];
-            instructions?: ParsedInstruction[];
-          };
-        };
-      };
-      error?: { message: string };
-    };
-    if (json.error) return { ok: false, reason: json.error.message };
-    if (!json.result) return { ok: false, reason: 'transaction not found or not finalized yet' };
-    if (json.result.meta?.err) return { ok: false, reason: 'transaction failed on-chain' };
+  const urls = (input.rpcUrl ?? PRO_PLAN.rpcUrl)
+    .split(',')
+    .map((url) => url.trim())
+    .filter(Boolean);
+  const timeoutMs = input.timeoutMs ?? 8_000;
+  let transaction: RpcTransaction | undefined;
+  let lastReason = 'verification error';
 
-    const blockTime = json.result.blockTime ?? undefined;
-    if (blockTime) {
-      const blockMs = blockTime * 1000;
-      if (input.minBlockTimeMs && blockMs < input.minBlockTimeMs) {
-        return { ok: false, reason: 'transaction predates this payment intent' };
-      }
-      if (input.maxAgeMs && Date.now() - blockMs > input.maxAgeMs) {
-        return { ok: false, reason: 'transaction is too old' };
-      }
-    } else if (input.maxAgeMs || input.minBlockTimeMs) {
-      return { ok: false, reason: 'transaction has no finalized block time' };
-    }
-
-    const keys = json.result.transaction.message.accountKeys;
-    if (input.reference && !keys.some((k) => k.pubkey === input.reference)) {
-      return { ok: false, reason: 'payment reference not present in transaction' };
-    }
-    if (input.memoIncludes) {
-      const memos = (json.result.transaction.message.instructions ?? [])
-        .map((ix) => {
-          if (typeof ix.parsed === 'string') return ix.parsed;
-          if (ix.parsed && typeof ix.parsed === 'object' && 'memo' in ix.parsed) {
-            return String((ix.parsed as { memo?: unknown }).memo ?? '');
+  for (const url of urls.length ? urls : [PRO_PLAN.rpcUrl]) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          signal: AbortSignal.timeout(timeoutMs),
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'getTransaction',
+            params: [
+              input.signature,
+              {
+                encoding: 'jsonParsed',
+                maxSupportedTransactionVersion: 0,
+                commitment: input.commitment ?? 'confirmed',
+              },
+            ],
+          }),
+        });
+        if (!res.ok) {
+          lastReason = `rpc ${res.status}`;
+          if (res.status >= 500 && attempt === 0) {
+            await new Promise((resolve) => setTimeout(resolve, 250));
+            continue;
           }
-          return '';
-        })
-        .filter(Boolean)
-        .join('\n');
-      if (!memos.includes(input.memoIncludes)) {
-        return { ok: false, reason: 'payment memo does not match this intent' };
+          break;
+        }
+        const json = (await res.json()) as { result?: RpcTransaction; error?: { message: string } };
+        if (json.error) {
+          lastReason = json.error.message;
+          break;
+        }
+        if (!json.result) {
+          lastReason = 'transaction not found or not finalized yet';
+          break;
+        }
+        transaction = json.result;
+        break;
+      } catch (err) {
+        lastReason = err instanceof Error ? err.message : 'verification error';
+        if (attempt === 0) {
+          await new Promise((resolve) => setTimeout(resolve, 250));
+          continue;
+        }
+        break;
       }
     }
-
-    const idx = keys.findIndex((k) => k.pubkey === input.expectedRecipient);
-    if (idx < 0) return { ok: false, reason: 'recipient not present in transaction' };
-    const pre = json.result.meta?.preBalances[idx] ?? 0;
-    const post = json.result.meta?.postBalances[idx] ?? 0;
-    const received = post - pre;
-    const sender = keys[0]?.pubkey;
-    if (received < input.minLamports) return { ok: false, reason: `underpaid: received ${received} lamports, need ${input.minLamports}` };
-    if (input.expectedSender && sender !== input.expectedSender) return { ok: false, reason: 'sender mismatch' };
-    return { ok: true, reason: 'verified', lamportsReceived: received, sender, slot: json.result.slot, blockTime };
-  } catch (err) {
-    return { ok: false, reason: err instanceof Error ? err.message : 'verification error' };
+    if (transaction) break;
   }
+
+  if (!transaction) return { ok: false, reason: lastReason };
+  if (transaction.meta?.err) return { ok: false, reason: 'transaction failed on-chain' };
+  if (!transaction.meta) return { ok: false, reason: 'transaction metadata missing' };
+
+  const blockTime = transaction.blockTime ?? undefined;
+  if (blockTime) {
+    const blockMs = blockTime * 1000;
+    if (input.minBlockTimeMs && blockMs < input.minBlockTimeMs) {
+      return { ok: false, reason: 'transaction predates this payment intent' };
+    }
+    if (input.maxAgeMs && Date.now() - blockMs > input.maxAgeMs) {
+      return { ok: false, reason: 'transaction is too old' };
+    }
+  } else if (input.maxAgeMs || input.minBlockTimeMs) {
+    return { ok: false, reason: 'transaction has no finalized block time' };
+  }
+
+  const keys = transaction.transaction.message.accountKeys;
+  if (input.reference && !keys.some((k) => k.pubkey === input.reference)) {
+    return { ok: false, reason: 'payment reference not present in transaction' };
+  }
+  if (input.memoIncludes) {
+    const memos = (transaction.transaction.message.instructions ?? [])
+      .map((ix) => {
+        if (typeof ix.parsed === 'string') return ix.parsed;
+        if (ix.parsed && typeof ix.parsed === 'object' && 'memo' in ix.parsed) {
+          return String((ix.parsed as { memo?: unknown }).memo ?? '');
+        }
+        return '';
+      })
+      .filter(Boolean)
+      .join('\n');
+    if (!memos.includes(input.memoIncludes)) {
+      return { ok: false, reason: 'payment memo does not match this intent' };
+    }
+  }
+
+  const idx = keys.findIndex((k) => k.pubkey === input.expectedRecipient);
+  if (idx < 0) return { ok: false, reason: 'recipient not present in transaction' };
+  const pre = transaction.meta.preBalances[idx];
+  const post = transaction.meta.postBalances[idx];
+  if (typeof pre !== 'number' || typeof post !== 'number') {
+    return { ok: false, reason: 'recipient balance is unavailable' };
+  }
+  const received = post - pre;
+  const sender = keys[0]?.pubkey;
+  if (received < input.minLamports) {
+    return { ok: false, reason: `underpaid: received ${received} lamports, need ${input.minLamports}` };
+  }
+  if (input.expectedSender && sender !== input.expectedSender) return { ok: false, reason: 'sender mismatch' };
+  return { ok: true, reason: 'verified', lamportsReceived: received, sender, slot: transaction.slot, blockTime };
 }

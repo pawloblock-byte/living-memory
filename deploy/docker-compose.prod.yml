@@ -1,0 +1,121 @@
+# Production profile: Postgres + one API writer + edge proxy + static web.
+#
+#   cp .env.example .env && edit secrets
+#   docker compose -f deploy/docker-compose.prod.yml up -d --build
+#
+# Keep API_REPLICAS at 1 unless you add user-aware sticky routing. The engine is
+# a write-behind cache of one per-user shard; two writers can overwrite each
+# other. Scale reads with the edge cache/CDN and scale vertically first.
+name: living-memory-prod
+
+x-api-env: &api-env
+  NODE_ENV: production
+  PORT: 8787
+  DATA_DIR: /data
+  DATABASE_URL: postgres://${POSTGRES_USER:-living}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-living_memory}
+  MASTER_KEY: ${MASTER_KEY:?set MASTER_KEY}
+  JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET}
+  TREASURY_ADDRESS: ${TREASURY_ADDRESS:?set TREASURY_ADDRESS}
+  SOLANA_RPC: ${SOLANA_RPC:-https://api.mainnet-beta.solana.com}
+  SOLANA_RPC_FALLBACK: ${SOLANA_RPC_FALLBACK:-https://solana-rpc.publicnode.com}
+  CORS_ORIGINS: ${CORS_ORIGINS:?set CORS_ORIGINS}
+  TRUST_PROXY: "1"
+  PLAN_PRICE_USD: ${PLAN_PRICE_USD:-19}
+  TEAM_PRICE_USD: ${TEAM_PRICE_USD:-29}
+  TRIAL_DAYS: ${TRIAL_DAYS:-7}
+  EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-hash}
+  EMBEDDING_MODEL: ${EMBEDDING_MODEL:-}
+  PG_POOL_MAX: ${PG_POOL_MAX:-20}
+  PG_STATEMENT_TIMEOUT_MS: ${PG_STATEMENT_TIMEOUT_MS:-15000}
+  RATE_LIMIT_MAX: ${RATE_LIMIT_MAX:-600}
+  MEMORY_WRITE_RPM: ${MEMORY_WRITE_RPM:-120}
+  CHAT_RPM: ${CHAT_RPM:-30}
+  ENGINE_MAX_SHARDS: ${ENGINE_MAX_SHARDS:-5000}
+  ENGINE_IDLE_EVICT_MS: ${ENGINE_IDLE_EVICT_MS:-600000}
+  LOG_LEVEL: ${LOG_LEVEL:-warn}
+  METRICS_PUBLIC: ${METRICS_PUBLIC:-0}
+  METRICS_TOKEN: ${METRICS_TOKEN:-}
+
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-living}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-living_memory}
+    command:
+      - postgres
+      - -c
+      - max_connections=200
+      - -c
+      - shared_buffers=256MB
+      - -c
+      - effective_cache_size=1GB
+      - -c
+      - wal_compression=on
+      - -c
+      - checkpoint_completion_target=0.9
+      - -c
+      - max_wal_size=2GB
+      - -c
+      - synchronous_commit=on
+    volumes:
+      - lm-pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-living} -d ${POSTGRES_DB:-living_memory}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  api:
+    build:
+      context: ..
+      dockerfile: apps/api/Dockerfile
+    environment: *api-env
+    expose:
+      - "8787"
+    volumes:
+      - lm-data:/data
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8787/live || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    restart: unless-stopped
+    stop_grace_period: 35s
+
+  edge:
+    image: nginx:1.27-alpine
+    ports:
+      - "${HTTP_PORT:-80}:80"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
+  web:
+    build:
+      context: ..
+      dockerfile: apps/web/Dockerfile
+      args:
+        VITE_API_URL: ${PUBLIC_API_URL:-http://localhost}
+        VITE_SOLANA_RPC: ${SOLANA_RPC:-https://api.mainnet-beta.solana.com}
+        VITE_TREASURY_ADDRESS: ${TREASURY_ADDRESS:-}
+        VITE_SOL_USD_FALLBACK: ${SOL_USD:-180}
+        VITE_GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+    ports:
+      - "${WEB_PORT:-8080}:80"
+    depends_on:
+      - api
+    restart: unless-stopped
+
+volumes:
+  lm-data:
+  lm-pg:

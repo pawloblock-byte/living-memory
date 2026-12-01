@@ -113,6 +113,7 @@ export interface EngineMeta {
   version: number;
   lastMaintenanceAt: number;
   lastReflectionAt: number;
+  codec?: string;
 }
 
 export interface EngineState {

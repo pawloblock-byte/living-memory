@@ -20,6 +20,7 @@ import {
 } from '@living-memory/shared-types';
 import { cosine, embed, jaccard, tokenSet, type Embedder } from './embedding.js';
 import { emptyState, type Persistence } from './store.js';
+import { decodeState, encodeState } from './serialization.js';
 
 const DAY = 86_400_000;
 
@@ -75,7 +76,13 @@ export class LivingMemoryEngine {
   private embedder?: Embedder;
   private summarizer?: Summarizer;
   private now: () => number;
-  private writeChain: Promise<void> = Promise.resolve();
+  private writeSeq = 0;
+  private savedSeq = 0;
+  private saving = false;
+  private softDirty = false;
+  private touchTimer?: ReturnType<typeof setTimeout>;
+  private tokenCache = new Map<string, Set<string>>();
+  private waiters: Array<{ seq: number; resolve: () => void; reject: (err: unknown) => void }> = [];
   private loaded = false;
 
   constructor(persistence: Persistence, options: EngineOptions = {}) {
@@ -94,18 +101,92 @@ export class LivingMemoryEngine {
       this.state = { ...emptyState(), ...loaded, meta: { ...emptyState().meta, ...loaded.meta } };
     }
     this.loaded = true;
+    this.tokenCache.clear();
     return this;
   }
 
-  /** Serialize saves so concurrent mutations never corrupt the store. */
+  private tokensFor(memory: Memory): Set<string> {
+    let cached = this.tokenCache.get(memory.id);
+    if (!cached) {
+      cached = tokenSet(memory.content);
+      this.tokenCache.set(memory.id, cached);
+    }
+    return cached;
+  }
+
+  /**
+   * Coalesce concurrent mutations into at most one in-flight save. A burst of
+   * writes no longer queues one full snapshot per write: the saver snapshots
+   * the latest state after each completed save. Every caller still resolves
+   * only after a snapshot that includes its own mutation is durable.
+   */
   private commit(): Promise<void> {
-    const snapshot = structuredClone(this.state);
-    this.writeChain = this.writeChain.then(() => this.persistence.save(snapshot));
-    return this.writeChain;
+    this.writeSeq++;
+    const seq = this.writeSeq;
+    const promise = new Promise<void>((resolve, reject) => {
+      this.waiters.push({ seq, resolve, reject });
+    });
+    if (!this.saving) void this.drain();
+    return promise;
+  }
+
+  private async drain(): Promise<void> {
+    if (this.saving) return;
+    this.saving = true;
+    try {
+      while (this.savedSeq < this.writeSeq) {
+        const target = this.writeSeq;
+        const encoded = JSON.stringify(encodeState(this.state));
+        if (this.persistence.saveSerialized) await this.persistence.saveSerialized(encoded);
+        else await this.persistence.save(decodeState(JSON.parse(encoded) as EngineState));
+        this.savedSeq = target;
+        this.softDirty = false;
+        if (this.touchTimer) {
+          clearTimeout(this.touchTimer);
+          this.touchTimer = undefined;
+        }
+        const ready = this.waiters.filter((w) => w.seq <= this.savedSeq);
+        this.waiters = this.waiters.filter((w) => w.seq > this.savedSeq);
+        for (const waiter of ready) waiter.resolve();
+      }
+    } catch (err) {
+      const pending = this.waiters;
+      this.waiters = [];
+      for (const waiter of pending) waiter.reject(err);
+    } finally {
+      this.saving = false;
+    }
   }
 
   async flush(): Promise<void> {
-    await this.writeChain;
+    if (this.touchTimer) {
+      clearTimeout(this.touchTimer);
+      this.touchTimer = undefined;
+    }
+    if (this.softDirty) {
+      this.softDirty = false;
+      this.writeSeq++;
+    }
+    if (this.savedSeq >= this.writeSeq && !this.saving) return;
+    const target = this.writeSeq;
+    const promise = new Promise<void>((resolve, reject) => {
+      this.waiters.push({ seq: target, resolve, reject });
+    });
+    if (!this.saving) void this.drain();
+    await promise;
+  }
+
+  /** Access counters are soft state: coalesce them instead of writing on every read. */
+  private scheduleTouchSave(delayMs = 1500): void {
+    this.softDirty = true;
+    if (this.touchTimer) return;
+    this.touchTimer = setTimeout(() => {
+      this.touchTimer = undefined;
+      if (!this.softDirty) return;
+      this.softDirty = false;
+      void this.commit().catch(() => undefined);
+    }, delayMs);
+    this.touchTimer.unref?.();
   }
 
   getConfig(): MaintenanceConfig {
@@ -193,13 +274,16 @@ export class LivingMemoryEngine {
     let bestDup: { memory: Memory; sim: number } | undefined;
     for (const m of candidates) {
       const sim = cosine(embedding, m.embedding);
-      if (sim >= this.config.dedupCosine && jaccard(tokens, tokenSet(m.content)) >= this.config.dedupJaccard) {
+      if (sim >= this.config.dedupCosine && jaccard(tokens, this.tokensFor(m)) >= this.config.dedupJaccard) {
         if (!bestDup || sim > bestDup.sim) bestDup = { memory: m, sim };
       }
     }
     if (bestDup) {
       const target = bestDup.memory;
-      if (content.length > target.content.length) target.content = content;
+      if (content.length > target.content.length) {
+        target.content = content;
+        this.tokenCache.delete(target.id);
+      }
       target.importance = clamp(Math.max(target.importance, importance) + 0.05);
       target.confidence = clamp(Math.max(target.confidence, confidence));
       target.accessCount += 1;
@@ -268,7 +352,7 @@ export class LivingMemoryEngine {
       if (m.type !== 'semantic' && m.type !== 'feedback' && m.network !== 'opinion' && m.network !== 'observation') continue;
       const mSubject = (m.metadata?.subject as string | undefined)?.toLowerCase() ?? '';
       const sim = cosine(embedding, m.embedding);
-      const jac = jaccard(tokens, tokenSet(m.content));
+      const jac = jaccard(tokens, this.tokensFor(m));
       const sameSubject = subject && mSubject && subject === mSubject;
       const changeCue = CHANGE_CUES.test(content);
       const sharedTags = tags.filter((t) => m.tags.includes(t));
@@ -355,7 +439,7 @@ export class LivingMemoryEngine {
 
     const hits: RecallHit[] = pool.map((m) => {
       const similarity = qVec ? (cosine(qVec, m.embedding) + 1) / 2 : 0;
-      const keyword = qTokens.size ? jaccard(qTokens, tokenSet(m.content)) : 0;
+      const keyword = qTokens.size ? jaccard(qTokens, this.tokensFor(m)) : 0;
       const ageDays = Math.max(0, (now - m.createdAt) / DAY);
       const recency = Math.exp((-Math.LN2 * ageDays) / 60);
       const reinforcement = clamp(Math.log2(1 + m.accessCount) / 6);
@@ -372,7 +456,7 @@ export class LivingMemoryEngine {
         h.memory.accessCount += 1;
         h.memory.lastAccessed = now;
       }
-      if (ranked.length) await this.commit();
+      if (ranked.length) this.scheduleTouchSave();
     }
     return ranked;
   }
@@ -467,6 +551,7 @@ export class LivingMemoryEngine {
     const m = this.state.memories.find((x) => x.id === id && x.agentId === agentId);
     if (!m) return false;
     this.state.memories = this.state.memories.filter((x) => x.id !== id);
+    this.tokenCache.delete(id);
     this.state.links = this.state.links.filter((l) => l.sourceId !== id && l.targetId !== id);
     this.log(agentId, 'purge', 1, `permanent delete ${id}`);
     await this.commit();
@@ -482,6 +567,7 @@ export class LivingMemoryEngine {
     );
     if (!doomed.size) return 0;
     this.state.memories = this.state.memories.filter((m) => !doomed.has(m.id));
+    for (const id of doomed) this.tokenCache.delete(id);
     this.state.links = this.state.links.filter((l) => !doomed.has(l.sourceId) && !doomed.has(l.targetId));
     this.log(agentId, 'purge', doomed.size, 'permanent delete');
     await this.commit();
@@ -895,6 +981,7 @@ export class LivingMemoryEngine {
       ...this.state.logs.filter((l) => !existingIds.has(l.agentId)),
       ...incoming.logs.filter((l) => incomingIds.has(l.agentId)),
     ];
+    this.tokenCache.clear();
     await this.commit();
   }
 
@@ -932,6 +1019,7 @@ export class LivingMemoryEngine {
         ? (parsed as { state?: unknown }).state
         : parsed;
     this.state = sanitizeEngineState(candidate);
+    this.tokenCache.clear();
     await this.commit();
   }
 
@@ -942,6 +1030,7 @@ export class LivingMemoryEngine {
     this.state.sessions = this.state.sessions.filter((s) => s.agentId !== agentId);
     this.state.logs = this.state.logs.filter((l) => l.agentId !== agentId);
     this.state.agents = this.state.agents.filter((a) => a.id !== agentId);
+    this.tokenCache.clear();
     await this.commit();
   }
 }

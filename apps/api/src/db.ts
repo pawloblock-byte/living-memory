@@ -2,7 +2,7 @@ import { PGlite } from '@electric-sql/pglite';
 import { Pool } from 'pg';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
-import type { Persistence } from '@living-memory/memory-engine';
+import { decodeState, encodeState, type Persistence } from '@living-memory/memory-engine';
 import type { EngineState } from '@living-memory/shared-types';
 import { decryptSecret, encryptSecret } from './security.js';
 
@@ -41,9 +41,12 @@ export async function createDriver(): Promise<Driver> {
   if (url && /^postgres(ql)?:\/\//.test(url)) {
     const pool = new Pool({
       connectionString: url,
-      max: 5,
-      idleTimeoutMillis: 10_000,
-      connectionTimeoutMillis: 10_000,
+      max: Number(process.env.PG_POOL_MAX || 20),
+      idleTimeoutMillis: Number(process.env.PG_IDLE_TIMEOUT_MS || 30_000),
+      connectionTimeoutMillis: Number(process.env.PG_CONNECT_TIMEOUT_MS || 10_000),
+      statement_timeout: Number(process.env.PG_STATEMENT_TIMEOUT_MS || 15_000),
+      query_timeout: Number(process.env.PG_QUERY_TIMEOUT_MS || 20_000),
+      application_name: process.env.PG_APP_NAME || 'living-memory-api',
       allowExitOnIdle: true,
     });
     pool.on('error', (err) => console.warn('[db] idle postgres client error:', err.message));
@@ -82,6 +85,8 @@ export async function createDriver(): Promise<Driver> {
   const db = new DatabaseSync(file);
   db.exec('PRAGMA journal_mode = WAL;');
   db.exec('PRAGMA synchronous = NORMAL;');
+  db.exec('PRAGMA busy_timeout = 5000;');
+  db.exec('PRAGMA temp_store = MEMORY;');
   return {
     kind: 'sqlite',
     async all<T>(sql: string, params: unknown[] = []) {
@@ -206,14 +211,65 @@ export async function initSchema(db: Driver): Promise<void> {
       meta TEXT,
       created_at BIGINT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS schema_meta (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS agent_owners (
+      agent_id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      created_at BIGINT NOT NULL
+    );
     CREATE INDEX IF NOT EXISTS idx_users_wallet ON app_users (wallet_address);
     CREATE INDEX IF NOT EXISTS idx_users_google ON app_users (google_sub);
     CREATE INDEX IF NOT EXISTS idx_payment_intents_user ON payment_intents (user_id, status);
+    CREATE INDEX IF NOT EXISTS idx_payment_intents_expiry ON payment_intents (status, expires_at);
     CREATE INDEX IF NOT EXISTS idx_user_snapshots_user ON user_snapshots (user_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_nonces_created ON nonces (created_at);
+    CREATE INDEX IF NOT EXISTS idx_used_payments_created ON used_payments (created_at);
     CREATE INDEX IF NOT EXISTS idx_team_members_user ON team_members (user_id);
     CREATE INDEX IF NOT EXISTS idx_agent_shares_team ON agent_shares (team_id);
+    CREATE INDEX IF NOT EXISTS idx_agent_shares_agent ON agent_shares (agent_id);
     CREATE INDEX IF NOT EXISTS idx_audit_team ON audit_log (team_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_agent_owners_user ON agent_owners (user_id);
   `);
+  // These are created separately: a legacy database may still contain duplicate
+  // wallet/google rows. The API keeps working, and the operator gets a clear log
+  // line instead of a failed startup.
+  for (const sql of [
+    'CREATE UNIQUE INDEX IF NOT EXISTS uq_users_wallet ON app_users (wallet_address) WHERE wallet_address IS NOT NULL',
+    'CREATE UNIQUE INDEX IF NOT EXISTS uq_users_google ON app_users (google_sub) WHERE google_sub IS NOT NULL',
+  ]) {
+    try {
+      await db.exec(sql);
+    } catch (err) {
+      console.warn(`[db] could not create unique index: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+}
+
+export async function getSchemaMeta(db: Driver, key: string): Promise<string | undefined> {
+  const rows = await db.all<{ value: string }>('SELECT value FROM schema_meta WHERE key = ?', [key]);
+  return rows[0]?.value;
+}
+
+export async function setSchemaMeta(db: Driver, key: string, value: string): Promise<void> {
+  await db.run(
+    'INSERT INTO schema_meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value',
+    [key, value],
+  );
+}
+
+export async function upsertAgentOwner(db: Driver, agentId: string, userId: string): Promise<void> {
+  await db.run(
+    'INSERT INTO agent_owners (agent_id, user_id, created_at) VALUES (?, ?, ?) ON CONFLICT (agent_id) DO UPDATE SET user_id = excluded.user_id',
+    [agentId, userId, Date.now()],
+  );
+}
+
+export async function getAgentOwner(db: Driver, agentId: string): Promise<string | undefined> {
+  const rows = await db.all<{ user_id: string }>('SELECT user_id FROM agent_owners WHERE agent_id = ?', [agentId]);
+  return rows[0]?.user_id;
 }
 
 /** Durable engine persistence: one portable JSON snapshot (works on SQLite + Postgres). */
@@ -225,9 +281,9 @@ export class DbStateStore implements Persistence {
     if (!rows[0]) return undefined;
     const raw = rows[0].state;
     try {
-      if (raw.startsWith('lmenc:')) return JSON.parse(decryptSecret(raw.slice(6))) as EngineState;
+      if (raw.startsWith('lmenc:')) return decodeState(JSON.parse(decryptSecret(raw.slice(6))) as EngineState);
       // Legacy plaintext snapshot: migrate it to an encrypted envelope.
-      const state = JSON.parse(raw) as EngineState;
+      const state = decodeState(JSON.parse(raw) as EngineState);
       await this.save(state);
       return state;
     } catch {
@@ -236,9 +292,14 @@ export class DbStateStore implements Persistence {
   }
 
   async save(state: EngineState): Promise<void> {
+    await this.saveSerialized(JSON.stringify(encodeState(state)));
+  }
+
+  async saveSerialized(json: string): Promise<void> {
+    const sealed = 'lmenc:' + encryptSecret(json);
     await this.db.run(
       'INSERT INTO memory_state (id, state, updated_at) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET state = excluded.state, updated_at = excluded.updated_at',
-      [this.id, 'lmenc:' + encryptSecret(JSON.stringify(state)), Date.now()],
+      [this.id, sealed, Date.now()],
     );
   }
 }
@@ -313,6 +374,7 @@ export async function createNonceRow(db: Driver, nonce: string): Promise<void> {
   await db.run('INSERT INTO nonces (nonce, created_at, used) VALUES (?, ?, 0)', [nonce, Date.now()]);
 }
 
+let lastNonceCleanup = 0;
 export async function consumeNonceRow(db: Driver, nonce: string, maxAgeMs = 10 * 60_000): Promise<boolean> {
   const cutoff = Date.now() - maxAgeMs;
   // Atomic single-use claim: two concurrent requests cannot both win.
@@ -320,7 +382,13 @@ export async function consumeNonceRow(db: Driver, nonce: string, maxAgeMs = 10 *
     nonce,
     cutoff,
   ]);
-  await db.run('DELETE FROM nonces WHERE created_at < ?', [Date.now() - 24 * 3600_000]);
+  // Avoid a write on every login under load; stale nonces are harmless after
+  // the 10 minute window, so a five minute sweep is enough.
+  const now = Date.now();
+  if (now - lastNonceCleanup > 5 * 60_000) {
+    lastNonceCleanup = now;
+    await db.run('DELETE FROM nonces WHERE created_at < ?', [now - 24 * 3600_000]);
+  }
   return claimed === 1;
 }
 

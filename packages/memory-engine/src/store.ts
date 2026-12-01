@@ -1,8 +1,11 @@
 import type { EngineState } from '@living-memory/shared-types';
+import { decodeState, encodeState } from './serialization.js';
 
 export interface Persistence {
   load(): Promise<EngineState | undefined>;
   save(state: EngineState): Promise<void>;
+  /** Optional fast path: persist an already-compacted JSON snapshot. */
+  saveSerialized?(json: string): Promise<void>;
 }
 
 export function emptyState(): EngineState {
@@ -27,6 +30,10 @@ export class MemoryPersistence implements Persistence {
 
   async save(state: EngineState): Promise<void> {
     this.state = structuredClone(state);
+  }
+
+  async saveSerialized(json: string): Promise<void> {
+    this.state = decodeState(JSON.parse(json) as EngineState);
   }
 }
 
@@ -113,18 +120,22 @@ export class IndexedDbPersistence implements Persistence {
         throw new Error('This mind is encrypted. A decryptor is required to open it.');
       }
       const json = await this.encryptor.decrypt((raw as { __encrypted: string }).__encrypted);
-      return JSON.parse(json) as EngineState;
+      return decodeState(JSON.parse(json) as EngineState);
     }
 
     // Legacy plaintext snapshot: migrate it to an encrypted envelope.
-    if (this.encryptor) await this.save(raw as EngineState);
-    return raw as EngineState;
+    if (this.encryptor) await this.save(decodeState(raw as EngineState));
+    return decodeState(raw as EngineState);
   }
 
   async save(state: EngineState): Promise<void> {
+    await this.saveSerialized(JSON.stringify(encodeState(state)));
+  }
+
+  async saveSerialized(json: string): Promise<void> {
     const value = this.encryptor
-      ? { __encrypted: await this.encryptor.encrypt(JSON.stringify(state)), v: 2 }
-      : state;
+      ? { __encrypted: await this.encryptor.encrypt(json), v: 2 }
+      : decodeState(JSON.parse(json) as EngineState);
     await this.writeRaw(value);
   }
 }
