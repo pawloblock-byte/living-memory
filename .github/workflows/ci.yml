@@ -22,7 +22,7 @@ jobs:
       - name: Solana gate tests
         run: npm run test:solana
       - name: Build web
-        run: npm run build
+        run: npm run build:web
       - name: Security regression gate (DOM sinks + CSP)
         run: npm run security:check
       - name: Dependency audit

@@ -65,7 +65,7 @@ npm run dev            # http://localhost:5173
 Build a static site:
 
 ```bash
-npm run build          # apps/web/dist
+npm run build:web      # apps/web/dist
 npm run build:pages    # same, with base path /living-memory/
 ```
 
@@ -219,7 +219,7 @@ Without `VITE_API_URL` the web app runs in local demo mode and says so on the Su
 npm run typecheck
 npm test             # memory engine + encrypted persistence + API + payment intents + local auth
 npm run test:solana  # access states + on-chain payment verification
-npm run build
+npm run build:web
 npm run security:check  # DOM sinks, cleartext URLs, production CSP
 ```
 

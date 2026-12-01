@@ -12,7 +12,8 @@
   "scripts": {
     "dev": "npm --workspace @living-memory/web run dev",
     "dev:api": "npm --workspace @living-memory/api run dev",
-    "build": "npm --workspace @living-memory/web run build",
+    "start": "npm --workspace @living-memory/api run start",
+    "build:web": "npm --workspace @living-memory/web run build",
     "build:pages": "GITHUB_PAGES=1 npm --workspace @living-memory/web run build",
     "preview": "npm --workspace @living-memory/web run preview",
     "test": "tsx packages/memory-engine/test/engine.test.ts && tsx packages/memory-engine/test/encrypted-store.test.ts && tsx apps/api/test/db.test.ts && tsx apps/api/test/payments.test.ts && tsx apps/api/test/sync-rbac.test.ts && tsx apps/api/test/routes.test.ts && tsx apps/web/test/local-auth.test.ts",
@@ -20,8 +21,10 @@
     "typecheck": "tsc --noEmit -p tsconfig.check.json",
     "security:check": "node scripts/security-check.mjs"
   },
+  "dependencies": {
+    "tsx": "^4.19.2"
+  },
   "devDependencies": {
-    "tsx": "^4.19.2",
     "typescript": "^5.7.3"
   },
   "engines": {

@@ -29,7 +29,7 @@ Run all of these and make sure they pass:
 npm run typecheck
 npm test
 npm run test:solana
-npm run build
+npm run build:web
 npm run security:check
 ```
 
