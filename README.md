@@ -45,6 +45,7 @@ Every memory lives on **two axes** plus a lifecycle:
 - **Local-first** — all state in IndexedDB; export/import the whole mind as JSON.
 - **Encrypted secrets** — LLM API keys encrypted with AES-256-GCM using a non-extractable browser `CryptoKey`; file vault encrypted the same way.
 - **Bring your own model** — OpenAI, Anthropic, Google, any OpenAI-compatible local server (Ollama, LM Studio, vLLM), or the built-in simulated adapter.
+- **Keyless embeddings** — the API can use a local Ollama embedding model (`EMBEDDING_PROVIDER=ollama`, `EMBEDDING_MODEL=all-minilm`), so real semantic retrieval does not require an external provider key.
 - **Server mode** — Fastify API with SQLite (default) or PostgreSQL, wallet/Google auth, per-user agents, and an MCP endpoint.
 - **MCP** — expose memory to Claude Code / any MCP client over JSON-RPC (`initialize`, `tools/list`, `tools/call`).
 - **Agent activity dashboard** — a complete, searchable audit trail of retained memories, project changes, sessions, maintenance passes, conversations and account events.

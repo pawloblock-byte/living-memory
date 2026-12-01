@@ -110,7 +110,7 @@ const PUBLIC_PLANS = [
       { label: 'Server-verified Solana Pay', available: true },
       { label: 'Encrypted cloud sync', available: true },
       { label: '30-version backups', available: true },
-      { label: 'Real embeddings (provider key)', available: true },
+      { label: 'Real embeddings (local or provider)', available: true },
       { label: 'Priority support', available: false },
     ],
   },
