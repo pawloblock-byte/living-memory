@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { MemoryPersistence, LivingMemoryEngine } from '../src/index.js';
+import { MemoryPersistence, LivingMemoryEngine, type Persistence } from '../src/index.js';
+import type { EngineState } from '@living-memory/shared-types';
 
 let passed = 0;
 function ok(name: string, fn: () => void | Promise<void>) {
@@ -38,6 +39,33 @@ async function main() {
     const e2 = await new LivingMemoryEngine(store).init();
     const hits = await e2.recall({ agentId: AGENT, query: 'auth refactor', limit: 5 });
     assert.ok(hits.some((h) => h.memory.content.includes('auth refactor')));
+  });
+
+  await ok('retain uses append-only journal patches, flush compacts', async () => {
+    let state: EngineState | undefined;
+    let snapshots = 0;
+    const patches: unknown[] = [];
+    const store: Persistence = {
+      async load() {
+        return state;
+      },
+      async save(next) {
+        state = next;
+      },
+      async saveSerialized(json) {
+        snapshots++;
+        state = JSON.parse(json) as EngineState;
+      },
+      async appendPatch(patch) {
+        patches.push(patch);
+      },
+    };
+    const engine = await new LivingMemoryEngine(store).init();
+    await engine.retain({ agentId: AGENT, type: 'semantic', network: 'world', content: 'Journaled retain without a full snapshot.' });
+    assert.equal(patches.length, 1);
+    assert.equal(snapshots, 0);
+    await engine.flush();
+    assert.equal(snapshots, 1, 'flush compacts the journal');
   });
 
   await ok('supports all four memory types', async () => {

@@ -227,9 +227,11 @@ Without `VITE_API_URL` the web app runs in local demo mode and says so on the Su
 ## Production deployment and scale
 
 The server keeps one in-memory engine per user and persists that shard as an
-encrypted snapshot. It is designed for **one API writer per user**. The shipped
-production profile runs Postgres, one API writer, an Nginx edge and the static
-web app:
+encrypted snapshot plus a small append-only journal. Retains write a few KB
+instead of re-encrypting the whole shard; a full snapshot compacts the journal
+every `ENGINE_JOURNAL_COMPACT_EVERY` patches and on shutdown/eviction. It is
+designed for **one API writer per user**. The shipped production profile runs
+Postgres, one API writer, an Nginx edge and the static web app:
 
 ```bash
 cp .env.example .env          # fill MASTER_KEY, JWT_SECRET, TREASURY_ADDRESS, CORS_ORIGINS, POSTGRES_PASSWORD
@@ -252,20 +254,27 @@ docker compose -f deploy/docker-compose.prod.yml logs -f api
 - Put TLS in front of the edge (Caddy, Cloudflare Tunnel, or your load balancer).
   `TRUST_PROXY=1` is already set in the production profile.
 
-Local load baseline on this Android/PRoot device (SQLite, 20 concurrent clients,
-one agent growing to ~450 memories): ~260 recall req/s at p50 70 ms, ~50 memory
-writes/s at p50 340 ms, ~2.1k health/s. Postgres on real server hardware removes
-the SQLite event-loop block; the engine is still a single writer per shard.
-See `scripts/loadtest.mjs`:
+Local load baseline on this Android/PRoot device (SQLite, in-process journal,
+20 concurrent clients), 50 independent users/agents:
+
+- retain: **~718 req/s**, p50 26 ms, p99 59 ms
+- recall: **~394 req/s**, p50 47 ms, p99 101 ms
+- health: ~2.6k req/s; snapshot list: ~2.3k req/s
+
+A single agent grown to ~2,300 memories is the pathological case (dedup/recall
+scan grows linearly): ~225 writes/s at p50 84 ms and ~60–100 recalls/s. That is
+why the production profile shards by user and caps `MEMORY_WRITE_RPM`. See
+`scripts/loadtest.mjs` (`USERS=50` for the multi-tenant profile):
 
 ```bash
-BASE_URL=http://127.0.0.1:8787 CONCURRENCY=50 DURATION=20 node scripts/loadtest.mjs
+BASE_URL=http://127.0.0.1:8787 USERS=50 CONCURRENCY=20 DURATION=10 node scripts/loadtest.mjs
 ```
 
-**Honest scaling limit:** a single very large agent (100k memories) makes every
-full-shard snapshot expensive; keep per-agent memory counts bounded, run
-maintenance regularly, and shard by user. Incremental per-memory persistence and
-pgvector indexing are the next steps for six-figure per-agent recall volume.
+**Honest scaling limit:** recalls still scan the user’s vectors linearly, and a
+very large single agent (100k memories) makes that scan slow. Keep per-agent
+counts bounded, run maintenance regularly, and shard by user. pgvector/HNSW
+indexing is the next step for six-figure per-agent recall volume; writes are
+already incremental.
 
 ## Development
 

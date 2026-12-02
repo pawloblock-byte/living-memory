@@ -4,11 +4,12 @@
  *
  *   BASE_URL=http://127.0.0.1:8787 DURATION=20 CONCURRENCY=50 node scripts/loadtest.mjs
  *
- * It creates a throwaway wallet account, one agent, then measures health,
+ * It creates USERS throwaway wallet accounts (one agent each), then measures health,
  * recall (read), retain (write) and snapshot-list phases. Exit code 1 if the
  * error rate is above MAX_ERROR_RATE (default 1%).
  */
 import http from 'node:http';
+import https from 'node:https';
 import nacl from 'tweetnacl';
 import bs58 from 'bs58';
 import { randomUUID } from 'node:crypto';
@@ -17,16 +18,18 @@ const BASE = process.env.BASE_URL || 'http://127.0.0.1:8787';
 const DURATION = Number(process.env.DURATION || 15);
 const CONCURRENCY = Number(process.env.CONCURRENCY || 50);
 const MAX_ERROR_RATE = Number(process.env.MAX_ERROR_RATE || 0.01);
+const USERS = Math.max(1, Number(process.env.USERS || 1));
 const url = new URL(BASE);
-const agent = new http.Agent({ keepAlive: true, maxSockets: CONCURRENCY * 2, maxFreeSockets: 64 });
+const client = url.protocol === 'https:' ? https : http;
+const agent = new client.Agent({ keepAlive: true, maxSockets: CONCURRENCY * 2, maxFreeSockets: 64 });
 
 function request(method, path, { token, body } = {}) {
   return new Promise((resolve, reject) => {
     const payload = body === undefined ? undefined : JSON.stringify(body);
-    const req = http.request(
+    const req = client.request(
       {
         hostname: url.hostname,
-        port: url.port || 80,
+        port: url.port || (url.protocol === 'https:' ? 443 : 80),
         path,
         method,
         agent,
@@ -103,7 +106,7 @@ async function phase(name, concurrency, seconds, fn) {
   return result;
 }
 
-async function main() {
+async function createSession(index) {
   const nonce = await request('POST', '/auth/nonce', { body: {} });
   if (nonce.status !== 200) throw new Error(`nonce failed: ${nonce.status} ${JSON.stringify(nonce.json)}`);
   const kp = nacl.sign.keyPair();
@@ -114,38 +117,46 @@ async function main() {
   });
   if (auth.status !== 200) throw new Error(`auth failed: ${auth.status} ${JSON.stringify(auth.json)}`);
   const token = auth.json.token;
-
-  const created = await request('POST', '/agents', { token, body: { name: 'Load Test Agent' } });
+  const created = await request('POST', '/agents', { token, body: { name: `Load Test Agent ${index}` } });
   if (created.status !== 200) throw new Error(`agent failed: ${created.status} ${JSON.stringify(created.json)}`);
-  const agentId = created.json.agent.id;
+  return { token, agentId: created.json.agent.id };
+}
+
+async function main() {
+  const sessions = [];
+  for (let i = 0; i < USERS; i++) sessions.push(await createSession(i));
 
   const results = [];
   results.push(await phase('health', Math.min(CONCURRENCY, 200), 5, () => request('GET', '/health')));
   results.push(
-    await phase('retain', Math.min(CONCURRENCY, 50), DURATION, (i) =>
-      request('POST', `/agents/${agentId}/memory`, {
-        token,
+    await phase('retain', Math.min(CONCURRENCY, 50), DURATION, (i) => {
+      const session = sessions[i % sessions.length];
+      return request('POST', `/agents/${session.agentId}/memory`, {
+        token: session.token,
         body: {
           content: `Load test memory ${i} ${randomUUID()} topic${i % 97} note${Math.random().toString(36).slice(2)} about distributed systems and durable agent recall.`,
           type: 'semantic',
           tags: ['loadtest', `w${i % 10}`],
         },
-      }),
-    ),
+      });
+    }),
   );
   results.push(
-    await phase('recall', CONCURRENCY, DURATION, () =>
-      request('GET', `/agents/${agentId}/memory?query=distributed%20postgres&limit=8`, { token }),
-    ),
+    await phase('recall', CONCURRENCY, DURATION, (i) => {
+      const session = sessions[i % sessions.length];
+      return request('GET', `/agents/${session.agentId}/memory?query=distributed%20postgres&limit=8`, {
+        token: session.token,
+      });
+    }),
   );
   results.push(
-    await phase('snapshots', Math.min(CONCURRENCY, 20), 5, () =>
-      request('GET', '/sync/snapshots', { token }),
+    await phase('snapshots', Math.min(CONCURRENCY, 20), 5, (i) =>
+      request('GET', '/sync/snapshots', { token: sessions[i % sessions.length].token }),
     ),
   );
 
   const failed = results.filter((r) => r.errorRate > MAX_ERROR_RATE * 100);
-  console.log(JSON.stringify({ base: BASE, concurrency: CONCURRENCY, results, ok: failed.length === 0 }, null, 2));
+  console.log(JSON.stringify({ base: BASE, users: USERS, concurrency: CONCURRENCY, results, ok: failed.length === 0 }, null, 2));
   if (failed.length) process.exitCode = 1;
 }
 

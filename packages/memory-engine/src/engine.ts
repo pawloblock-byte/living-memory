@@ -20,7 +20,7 @@ import {
 } from '@living-memory/shared-types';
 import { cosine, embed, jaccard, tokenSet, type Embedder } from './embedding.js';
 import { emptyState, type Persistence } from './store.js';
-import { decodeState, encodeState } from './serialization.js';
+import { decodeState, encodeState, type StatePatch } from './serialization.js';
 
 const DAY = 86_400_000;
 
@@ -28,6 +28,8 @@ export interface SummarizerInput {
   episodes: Memory[];
   agentId: string;
 }
+
+type WriteEntry = { seq: number; patch?: StatePatch; resolve: () => void; reject: (err: unknown) => void };
 
 export type Summarizer = (
   input: SummarizerInput,
@@ -81,8 +83,14 @@ export class LivingMemoryEngine {
   private saving = false;
   private softDirty = false;
   private touchTimer?: ReturnType<typeof setTimeout>;
+  private softMemories: Memory[] = [];
   private tokenCache = new Map<string, Set<string>>();
-  private waiters: Array<{ seq: number; resolve: () => void; reject: (err: unknown) => void }> = [];
+  private normCache = new Map<string, number>();
+  private vectorCache = new Map<string, Float32Array>();
+  private tokenIndex = new Map<string, Set<Memory>>();
+  private entries: WriteEntry[] = [];
+  private patchCount = 0;
+  private forceSnapshot = false;
   private loaded = false;
 
   constructor(persistence: Persistence, options: EngineOptions = {}) {
@@ -101,7 +109,7 @@ export class LivingMemoryEngine {
       this.state = { ...emptyState(), ...loaded, meta: { ...emptyState().meta, ...loaded.meta } };
     }
     this.loaded = true;
-    this.tokenCache.clear();
+    this.rebuildIndexes();
     return this;
   }
 
@@ -114,17 +122,95 @@ export class LivingMemoryEngine {
     return cached;
   }
 
-  /**
-   * Coalesce concurrent mutations into at most one in-flight save. A burst of
-   * writes no longer queues one full snapshot per write: the saver snapshots
-   * the latest state after each completed save. Every caller still resolves
-   * only after a snapshot that includes its own mutation is durable.
-   */
+  private vectorFor(memory: Memory): Float32Array {
+    let vector = this.vectorCache.get(memory.id);
+    if (!vector) {
+      vector = Float32Array.from(memory.embedding);
+      this.vectorCache.set(memory.id, vector);
+    }
+    return vector;
+  }
+
+  private normFor(memory: Memory): number {
+    let norm = this.normCache.get(memory.id);
+    if (norm === undefined) {
+      const vector = this.vectorFor(memory);
+      let sum = 0;
+      for (let i = 0; i < vector.length; i++) sum += vector[i] * vector[i];
+      norm = Math.sqrt(sum) || 1;
+      this.normCache.set(memory.id, norm);
+    }
+    return norm;
+  }
+
+  private similarity(query: Float32Array, queryNorm: number, memory: Memory): number {
+    const vector = this.vectorFor(memory);
+    if (!query.length || !vector.length) return 0;
+    const n = Math.min(query.length, vector.length);
+    let dot = 0;
+    for (let i = 0; i < n; i++) dot += query[i] * vector[i];
+    return (dot / (queryNorm * this.normFor(memory)) + 1) / 2;
+  }
+
+  private indexMemory(memory: Memory): void {
+    for (const token of this.tokensFor(memory)) {
+      let bucket = this.tokenIndex.get(token);
+      if (!bucket) {
+        bucket = new Set();
+        this.tokenIndex.set(token, bucket);
+      }
+      bucket.add(memory);
+    }
+  }
+
+  private unindexMemory(memory: Memory): void {
+    for (const token of this.tokensFor(memory)) {
+      const bucket = this.tokenIndex.get(token);
+      if (!bucket) continue;
+      bucket.delete(memory);
+      if (!bucket.size) this.tokenIndex.delete(token);
+    }
+  }
+
+  private rebuildIndexes(): void {
+    this.tokenCache.clear();
+    this.normCache.clear();
+    this.vectorCache.clear();
+    this.tokenIndex.clear();
+    for (const memory of this.state.memories) this.indexMemory(memory);
+  }
+
+  /** Memories sharing at least one query token; exact Jaccard is required for dedup anyway. */
+  private tokenCandidates(tokens: Set<string>): Set<Memory> {
+    const found = new Set<Memory>();
+    for (const token of tokens) {
+      const bucket = this.tokenIndex.get(token);
+      if (!bucket) continue;
+      for (const memory of bucket) found.add(memory);
+    }
+    return found;
+  }
+
   private commit(): Promise<void> {
+    return this.enqueue(undefined);
+  }
+
+  private commitPatch(patch: StatePatch): Promise<void> {
+    return this.enqueue(patch);
+  }
+
+  /**
+   * Every mutation enters one ordered write queue. When the persistence layer
+   * supports append-only patches (Postgres/SQLite server stores), the hot
+   * retain path writes a few KB instead of a full shard snapshot. A full
+   * snapshot is taken periodically to compact the journal, or whenever a
+   * non-patchable mutation arrives.
+   */
+  private enqueue(patch: StatePatch | undefined): Promise<void> {
     this.writeSeq++;
     const seq = this.writeSeq;
     const promise = new Promise<void>((resolve, reject) => {
-      this.waiters.push({ seq, resolve, reject });
+      this.entries.push({ seq, patch, resolve, reject });
     });
     if (!this.saving) void this.drain();
     return promise;
@@ -133,28 +219,50 @@ export class LivingMemoryEngine {
   private async drain(): Promise<void> {
     if (this.saving) return;
     this.saving = true;
+    let batch: WriteEntry[] = [];
     try {
-      while (this.savedSeq < this.writeSeq) {
-        const target = this.writeSeq;
-        const encoded = JSON.stringify(encodeState(this.state));
-        if (this.persistence.saveSerialized) await this.persistence.saveSerialized(encoded);
-        else await this.persistence.save(decodeState(JSON.parse(encoded) as EngineState));
-        this.savedSeq = target;
-        this.softDirty = false;
-        if (this.touchTimer) {
-          clearTimeout(this.touchTimer);
-          this.touchTimer = undefined;
+      while (this.entries.length) {
+        batch = this.entries;
+        this.entries = [];
+        const last = batch[batch.length - 1].seq;
+        const compactEvery = Number(process.env.ENGINE_JOURNAL_COMPACT_EVERY ?? 500);
+        const canPatch =
+          !!this.persistence.appendPatch &&
+          !this.forceSnapshot &&
+          batch.every((e) => e.patch !== undefined) &&
+          this.patchCount + batch.length <= compactEvery;
+
+        if (canPatch) {
+          for (const entry of batch) await this.persistence.appendPatch!(entry.patch!);
+          this.patchCount += batch.length;
+          this.savedSeq = last;
+        } else {
+          const target = this.writeSeq;
+          const encoded = JSON.stringify(encodeState(this.state));
+          if (this.persistence.saveSerialized) await this.persistence.saveSerialized(encoded);
+          else await this.persistence.save(decodeState(JSON.parse(encoded) as EngineState));
+          this.savedSeq = target;
+          this.patchCount = 0;
+          this.forceSnapshot = false;
+          this.softDirty = false;
+          this.softMemories = [];
+          if (this.touchTimer) {
+            clearTimeout(this.touchTimer);
+            this.touchTimer = undefined;
+          }
         }
-        const ready = this.waiters.filter((w) => w.seq <= this.savedSeq);
-        this.waiters = this.waiters.filter((w) => w.seq > this.savedSeq);
-        for (const waiter of ready) waiter.resolve();
+        for (const entry of batch) entry.resolve();
       }
     } catch (err) {
-      const pending = this.waiters;
-      this.waiters = [];
-      for (const waiter of pending) waiter.reject(err);
+      // Keep the in-memory state; the next write takes a full snapshot.
+      this.forceSnapshot = true;
+      const pending = batch.concat(this.entries);
+      batch = [];
+      this.entries = [];
+      for (const entry of pending) entry.reject(err);
     } finally {
       this.saving = false;
+      if (this.entries.length && !this.saving) void this.drain();
     }
   }
 
@@ -163,28 +271,26 @@ export class LivingMemoryEngine {
       clearTimeout(this.touchTimer);
       this.touchTimer = undefined;
     }
-    if (this.softDirty) {
-      this.softDirty = false;
-      this.writeSeq++;
-    }
-    if (this.savedSeq >= this.writeSeq && !this.saving) return;
-    const target = this.writeSeq;
-    const promise = new Promise<void>((resolve, reject) => {
-      this.waiters.push({ seq: target, resolve, reject });
-    });
-    if (!this.saving) void this.drain();
-    await promise;
+    this.softDirty = false;
+    this.softMemories = [];
+    if (this.savedSeq >= this.writeSeq && !this.saving && this.entries.length === 0 && this.patchCount === 0) return;
+    await this.commit();
   }
 
   /** Access counters are soft state: coalesce them instead of writing on every read. */
-  private scheduleTouchSave(delayMs = 1500): void {
+  private scheduleTouchSave(memories: Memory[] = [], delayMs = 1500): void {
+    for (const memory of memories) {
+      if (!this.softMemories.includes(memory)) this.softMemories.push(memory);
+    }
     this.softDirty = true;
     if (this.touchTimer) return;
     this.touchTimer = setTimeout(() => {
       this.touchTimer = undefined;
       if (!this.softDirty) return;
       this.softDirty = false;
-      void this.commit().catch(() => undefined);
+      const patch = this.softMemories.filter((memory) => this.state.memories.includes(memory));
+      this.softMemories = [];
+      if (patch.length) void this.commitPatch({ memories: patch }).catch(() => undefined);
     }, delayMs);
     this.touchTimer.unref?.();
   }
@@ -264,25 +370,35 @@ export class LivingMemoryEngine {
     const confidence = clamp(input.confidence ?? (input.type === 'semantic' ? 0.8 : 0.7));
     const importance = clamp(input.importance ?? 0.5);
 
-    const candidates = this.active(input.agentId).filter((m) =>
+    const tokens = tokenSet(content);
+    const allowed = (m: Memory) =>
       ['semantic', 'opinion', 'feedback', 'world', 'observation'].includes(m.network) ||
-      ['semantic', 'feedback'].includes(m.type),
-    );
+      ['semantic', 'feedback'].includes(m.type);
+    const candidates =
+      this.config.dedupJaccard > 0 && tokens.size > 0
+        ? [...this.tokenCandidates(tokens)].filter(
+            (m) => m.agentId === input.agentId && m.trashStatus === 'none' && !m.supersededBy && allowed(m),
+          )
+        : this.active(input.agentId).filter(allowed);
 
     // 1) Semantic deduplication — merge near-identical memories instead of piling up.
-    const tokens = tokenSet(content);
     let bestDup: { memory: Memory; sim: number } | undefined;
     for (const m of candidates) {
+      // Jaccard is an order of magnitude cheaper than a 384-dim cosine, and it
+      // is a hard requirement for a duplicate. Check it first.
+      if (jaccard(tokens, this.tokensFor(m)) < this.config.dedupJaccard) continue;
       const sim = cosine(embedding, m.embedding);
-      if (sim >= this.config.dedupCosine && jaccard(tokens, this.tokensFor(m)) >= this.config.dedupJaccard) {
-        if (!bestDup || sim > bestDup.sim) bestDup = { memory: m, sim };
+      if (sim >= this.config.dedupCosine && (!bestDup || sim > bestDup.sim)) {
+        bestDup = { memory: m, sim };
       }
     }
     if (bestDup) {
       const target = bestDup.memory;
       if (content.length > target.content.length) {
+        this.unindexMemory(target);
         target.content = content;
         this.tokenCache.delete(target.id);
+        this.indexMemory(target);
       }
       target.importance = clamp(Math.max(target.importance, importance) + 0.05);
       target.confidence = clamp(Math.max(target.confidence, confidence));
@@ -291,8 +407,8 @@ export class LivingMemoryEngine {
       target.tags = Array.from(new Set([...target.tags, ...tags]));
       target.metadata = { ...target.metadata, ...(input.metadata ?? {}), mergedAt: now };
       if (input.sessionId && !target.sessionId) target.sessionId = input.sessionId;
-      this.addLink(input.agentId, target.id, target.id, 'refines');
-      await this.commit();
+      const link = this.addLink(input.agentId, target.id, target.id, 'refines');
+      await this.commitPatch({ memories: [target], links: link ? [link] : [] });
       return { memory: target, action: 'merged', related: [] };
     }
 
@@ -310,11 +426,20 @@ export class LivingMemoryEngine {
         now,
       });
       this.state.memories.push(memory);
+      this.indexMemory(memory);
       older.supersededBy = memory.id;
       older.metadata = { ...older.metadata, supersededAt: now };
-      this.addLink(input.agentId, memory.id, older.id, 'supersedes');
-      this.addLink(input.agentId, memory.id, older.id, CHANGE_CUES.test(content) ? 'refines' : 'contradicts');
-      await this.commit();
+      const supersedes = this.addLink(input.agentId, memory.id, older.id, 'supersedes');
+      const relation = this.addLink(
+        input.agentId,
+        memory.id,
+        older.id,
+        CHANGE_CUES.test(content) ? 'refines' : 'contradicts',
+      );
+      await this.commitPatch({
+        memories: [memory, older],
+        links: [supersedes, relation].filter((l): l is MemoryLink => !!l),
+      });
       return { memory, action: 'superseded', related: [older] };
     }
 
@@ -329,7 +454,8 @@ export class LivingMemoryEngine {
       now,
     });
     this.state.memories.push(memory);
-    await this.commit();
+    this.indexMemory(memory);
+    await this.commitPatch({ memories: [memory] });
     return { memory, action: 'created', related: [] };
   }
 
@@ -409,10 +535,19 @@ export class LivingMemoryEngine {
     };
   }
 
-  private addLink(agentId: string, sourceId: string, targetId: string, relation: MemoryLink['relation']): void {
-    if (sourceId === targetId) return;
-    if (this.state.links.some((l) => l.sourceId === sourceId && l.targetId === targetId && l.relation === relation)) return;
-    this.state.links.push({ id: uuid(), agentId, sourceId, targetId, relation, createdAt: this.now() });
+  private addLink(
+    agentId: string,
+    sourceId: string,
+    targetId: string,
+    relation: MemoryLink['relation'],
+  ): MemoryLink | undefined {
+    if (sourceId === targetId) return undefined;
+    if (this.state.links.some((l) => l.sourceId === sourceId && l.targetId === targetId && l.relation === relation)) {
+      return undefined;
+    }
+    const link = { id: uuid(), agentId, sourceId, targetId, relation, createdAt: this.now() };
+    this.state.links.push(link);
+    return link;
   }
 
   /* ------------------------------------------------------------------ */
@@ -423,7 +558,13 @@ export class LivingMemoryEngine {
     await this.init();
     const now = this.now();
     const q = (options.query ?? '').trim();
-    const qVec = q ? await this.doEmbed(q) : undefined;
+    const qVec = q ? new Float32Array(await this.doEmbed(q)) : undefined;
+    let qNorm = 1;
+    if (qVec) {
+      let sum = 0;
+      for (let i = 0; i < qVec.length; i++) sum += qVec[i] * qVec[i];
+      qNorm = Math.sqrt(sum) || 1;
+    }
     const qTokens = tokenSet(q);
     const limit = options.limit ?? 8;
     const minScore = options.minScore ?? 0.01;
@@ -437,8 +578,12 @@ export class LivingMemoryEngine {
       return true;
     });
 
-    const hits: RecallHit[] = pool.map((m) => {
-      const similarity = qVec ? (cosine(qVec, m.embedding) + 1) / 2 : 0;
+    // Top-k selection without allocating/sorting an object per memory. At a
+    // few thousand memories this is the difference between a GC-bound recall
+    // and a predictable one.
+    const ranked: RecallHit[] = [];
+    for (const m of pool) {
+      const similarity = qVec ? this.similarity(qVec, qNorm, m) : 0;
       const keyword = qTokens.size ? jaccard(qTokens, this.tokensFor(m)) : 0;
       const ageDays = Math.max(0, (now - m.createdAt) / DAY);
       const recency = Math.exp((-Math.LN2 * ageDays) / 60);
@@ -447,16 +592,20 @@ export class LivingMemoryEngine {
       const score = q
         ? 0.5 * similarity + 0.22 * keyword + 0.12 * importance + 0.08 * recency + 0.08 * reinforcement
         : 0.45 * importance + 0.3 * recency + 0.25 * reinforcement;
-      return { memory: m, score, parts: { similarity, keyword, importance, recency, reinforcement } };
-    });
-
-    const ranked = hits.filter((h) => h.score >= minScore).sort((a, b) => b.score - a.score).slice(0, limit);
+      if (score < minScore) continue;
+      if (ranked.length >= limit && score <= ranked[ranked.length - 1].score) continue;
+      const hit: RecallHit = { memory: m, score, parts: { similarity, keyword, importance, recency, reinforcement } };
+      let at = ranked.length;
+      while (at > 0 && ranked[at - 1].score < score) at--;
+      ranked.splice(at, 0, hit);
+      if (ranked.length > limit) ranked.pop();
+    }
     if (options.touch !== false) {
       for (const h of ranked) {
         h.memory.accessCount += 1;
         h.memory.lastAccessed = now;
       }
-      if (ranked.length) this.scheduleTouchSave();
+      if (ranked.length) this.scheduleTouchSave(ranked.map((h) => h.memory));
     }
     return ranked;
   }
@@ -550,6 +699,7 @@ export class LivingMemoryEngine {
   async purgeMemory(agentId: string, id: string): Promise<boolean> {
     const m = this.state.memories.find((x) => x.id === id && x.agentId === agentId);
     if (!m) return false;
+    this.unindexMemory(m);
     this.state.memories = this.state.memories.filter((x) => x.id !== id);
     this.tokenCache.delete(id);
     this.state.links = this.state.links.filter((l) => l.sourceId !== id && l.targetId !== id);
@@ -566,6 +716,9 @@ export class LivingMemoryEngine {
         .map((m) => m.id),
     );
     if (!doomed.size) return 0;
+    for (const memory of this.state.memories) {
+      if (doomed.has(memory.id)) this.unindexMemory(memory);
+    }
     this.state.memories = this.state.memories.filter((m) => !doomed.has(m.id));
     for (const id of doomed) this.tokenCache.delete(id);
     this.state.links = this.state.links.filter((l) => !doomed.has(l.sourceId) && !doomed.has(l.targetId));
@@ -981,7 +1134,7 @@ export class LivingMemoryEngine {
       ...this.state.logs.filter((l) => !existingIds.has(l.agentId)),
       ...incoming.logs.filter((l) => incomingIds.has(l.agentId)),
     ];
-    this.tokenCache.clear();
+    this.rebuildIndexes();
     await this.commit();
   }
 
@@ -992,6 +1145,8 @@ export class LivingMemoryEngine {
     for (const memory of this.state.memories) {
       if (!agentIds.has(memory.agentId)) continue;
       memory.embedding = await this.doEmbed(memory.content);
+      this.vectorCache.delete(memory.id);
+      this.normCache.delete(memory.id);
       changed++;
     }
     if (changed) await this.commit();
@@ -1030,7 +1185,7 @@ export class LivingMemoryEngine {
     this.state.sessions = this.state.sessions.filter((s) => s.agentId !== agentId);
     this.state.logs = this.state.logs.filter((l) => l.agentId !== agentId);
     this.state.agents = this.state.agents.filter((a) => a.id !== agentId);
-    this.tokenCache.clear();
+    this.rebuildIndexes();
     await this.commit();
   }
 }

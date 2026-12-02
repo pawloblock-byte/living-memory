@@ -1,4 +1,5 @@
 import type { EngineState } from '@living-memory/shared-types';
+import type { StatePatch } from './serialization.js';
 import { decodeState, encodeState } from './serialization.js';
 
 export interface Persistence {
@@ -6,6 +7,8 @@ export interface Persistence {
   save(state: EngineState): Promise<void>;
   /** Optional fast path: persist an already-compacted JSON snapshot. */
   saveSerialized?(json: string): Promise<void>;
+  /** Persist a small append-only change set instead of a full snapshot. */
+  appendPatch?(patch: StatePatch): Promise<void>;
 }
 
 export function emptyState(): EngineState {

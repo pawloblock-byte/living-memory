@@ -2,7 +2,15 @@ import { PGlite } from '@electric-sql/pglite';
 import { Pool } from 'pg';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { decodeState, encodeState, type Persistence } from '@living-memory/memory-engine';
+import {
+  applyStatePatch,
+  decodePatch,
+  decodeState,
+  encodePatch,
+  encodeState,
+  type Persistence,
+  type StatePatch,
+} from '@living-memory/memory-engine';
 import type { EngineState } from '@living-memory/shared-types';
 import { decryptSecret, encryptSecret } from './security.js';
 
@@ -135,6 +143,12 @@ export async function initSchema(db: Driver): Promise<void> {
       state TEXT NOT NULL,
       updated_at BIGINT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS memory_journal (
+      shard_id TEXT NOT NULL,
+      seq ${db.kind === 'postgres' ? 'BIGSERIAL' : 'INTEGER'} PRIMARY KEY${db.kind === 'postgres' ? '' : ' AUTOINCREMENT'},
+      data TEXT NOT NULL,
+      created_at BIGINT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS app_users (
       id TEXT PRIMARY KEY,
       wallet_address TEXT,
@@ -232,6 +246,7 @@ export async function initSchema(db: Driver): Promise<void> {
     CREATE INDEX IF NOT EXISTS idx_agent_shares_agent ON agent_shares (agent_id);
     CREATE INDEX IF NOT EXISTS idx_audit_team ON audit_log (team_id, created_at);
     CREATE INDEX IF NOT EXISTS idx_agent_owners_user ON agent_owners (user_id);
+    CREATE INDEX IF NOT EXISTS idx_memory_journal_shard ON memory_journal (shard_id, seq);
   `);
   // These are created separately: a legacy database may still contain duplicate
   // wallet/google rows. The API keeps working, and the operator gets a clear log
@@ -281,10 +296,23 @@ export class DbStateStore implements Persistence {
     if (!rows[0]) return undefined;
     const raw = rows[0].state;
     try {
-      if (raw.startsWith('lmenc:')) return decodeState(JSON.parse(decryptSecret(raw.slice(6))) as EngineState);
-      // Legacy plaintext snapshot: migrate it to an encrypted envelope.
-      const state = decodeState(JSON.parse(raw) as EngineState);
-      await this.save(state);
+      let state: EngineState;
+      if (raw.startsWith('lmenc:')) state = decodeState(JSON.parse(decryptSecret(raw.slice(6))) as EngineState);
+      else {
+        // Legacy plaintext snapshot: migrate it to an encrypted envelope below.
+        state = decodeState(JSON.parse(raw) as EngineState);
+      }
+      const journal = await this.db.all<{ data: string }>(
+        'SELECT data FROM memory_journal WHERE shard_id = ? ORDER BY seq',
+        [this.id],
+      );
+      if (journal.length) {
+        for (const row of journal) state = applyStatePatch(state, decodePatch(JSON.parse(row.data) as StatePatch));
+        // Replaying the journal made the snapshot stale; compact immediately.
+        await this.save(state);
+      } else if (!raw.startsWith('lmenc:')) {
+        await this.save(state);
+      }
       return state;
     } catch {
       return undefined;
@@ -301,6 +329,16 @@ export class DbStateStore implements Persistence {
       'INSERT INTO memory_state (id, state, updated_at) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET state = excluded.state, updated_at = excluded.updated_at',
       [this.id, sealed, Date.now()],
     );
+    // Everything up to this snapshot is now durable; older journal rows are redundant.
+    await this.db.run('DELETE FROM memory_journal WHERE shard_id = ?', [this.id]);
+  }
+
+  async appendPatch(patch: StatePatch): Promise<void> {
+    await this.db.run('INSERT INTO memory_journal (shard_id, data, created_at) VALUES (?, ?, ?)', [
+      this.id,
+      JSON.stringify(encodePatch(patch)),
+      Date.now(),
+    ]);
   }
 }
 

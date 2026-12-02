@@ -48,6 +48,23 @@ async function main() {
   const migrated = await db.all<{ state: string }>('SELECT state FROM memory_state WHERE id = ?', ['legacy']);
   assert.ok(migrated[0].state.startsWith('lmenc:'), 'legacy snapshot migrates on load');
 
+  const patchMemory = {
+    ...state.memories[0],
+    id: 'm2',
+    content: 'JOURNAL-SECRET-MARKER appended without a full snapshot.',
+  };
+  await store.appendPatch({ memories: [patchMemory] });
+  const withPatch = await store.load();
+  assert.equal(withPatch?.memories.length, 2);
+  assert.equal(withPatch?.memories.some((m) => m.id === 'm2'), true);
+  const journalAfter = await db.all<{ n: number }>('SELECT COUNT(*) AS n FROM memory_journal');
+  assert.equal(Number(journalAfter[0].n), 0, 'journal compacts after replay');
+
+  await store.appendPatch({ memories: [{ ...state.memories[0], content: 'UPDATED-BY-PATCH' }] });
+  const updated = await store.load();
+  assert.equal(updated?.memories.find((m) => m.id === 'm1')?.content, 'UPDATED-BY-PATCH');
+  assert.equal(updated?.memories.find((m) => m.id === 'm1')?.embedding.length, 0);
+
   process.env.MASTER_KEY = Buffer.alloc(32, 9).toString('base64');
   assert.equal(await store.load(), undefined, 'a different key cannot open the snapshot');
 
@@ -55,7 +72,7 @@ async function main() {
   rmSync(path, { force: true });
   rmSync(path + '-wal', { force: true });
   rmSync(path + '-shm', { force: true });
-  console.log('  ✓ encrypted server snapshot, legacy migration and key mismatch');
+  console.log('  ✓ encrypted server snapshot, journal replay, legacy migration and key mismatch');
   console.log('\n1 server persistence test passed');
 }
 

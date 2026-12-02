@@ -1,4 +1,4 @@
-import type { EngineState, Memory } from '@living-memory/shared-types';
+import type { EngineState, Memory, MemoryLink } from '@living-memory/shared-types';
 
 const QUANT_PREFIX = 'q8:';
 
@@ -55,4 +55,49 @@ export function decodeState(state: EngineState): EngineState {
     ...state,
     memories: state.memories.map((m: Memory) => ({ ...m, embedding: decodeEmbedding(m.embedding) })),
   };
+}
+
+/**
+ * Small append-only change set. The hot `retain` path persists one of these
+ * instead of re-encoding the whole shard; a full snapshot periodically
+ * compacts the journal.
+ */
+export interface StatePatch {
+  memories?: Memory[];
+  links?: MemoryLink[];
+  deleteMemories?: string[];
+}
+
+export function encodePatch(patch: StatePatch): StatePatch {
+  return {
+    ...patch,
+    memories: patch.memories?.map((m) => ({ ...m, embedding: encodeEmbedding(m.embedding) as unknown as number[] })),
+  };
+}
+
+export function decodePatch(patch: StatePatch): StatePatch {
+  return {
+    ...patch,
+    memories: patch.memories?.map((m) => ({ ...m, embedding: decodeEmbedding(m.embedding) })),
+  };
+}
+
+export function applyStatePatch(state: EngineState, patch: StatePatch): EngineState {
+  const removed = new Set(patch.deleteMemories ?? []);
+  const byId = new Map<string, Memory>();
+  for (const memory of state.memories) {
+    if (!removed.has(memory.id)) byId.set(memory.id, memory);
+  }
+  for (const memory of patch.memories ?? []) {
+    if (!removed.has(memory.id)) byId.set(memory.id, memory);
+  }
+  const links = state.links.slice();
+  const knownLinks = new Set(links.map((l) => l.id));
+  for (const link of patch.links ?? []) {
+    if (!knownLinks.has(link.id)) {
+      links.push(link);
+      knownLinks.add(link.id);
+    }
+  }
+  return { ...state, memories: [...byId.values()], links };
 }

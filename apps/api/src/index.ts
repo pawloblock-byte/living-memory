@@ -564,7 +564,7 @@ async function buildServer() {
 
   /* ----------------------------- Auth ----------------------------- */
 
-  const authLimit = { config: { rateLimit: { max: 10, timeWindow: '1 minute' } } };
+  const authLimit = { config: { rateLimit: { max: Number(process.env.AUTH_RATE_MAX || 30), timeWindow: '1 minute' } } };
 
   app.post('/auth/nonce', authLimit, async () => {
     const nonce = makeNonce();
