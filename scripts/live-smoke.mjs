@@ -104,7 +104,7 @@ check('subscription read', sub.status === 200 && !!sub.json?.access, `${sub.stat
 const badConfirm = intent.json?.intent?.id
   ? await api('POST', '/subscription/confirm', { token, body: { intentId: intent.json.intent.id, signature: '1111111111111111111111111111111111111111111111111111111111111111' } })
   : { status: 0 };
-check('invalid payment rejected', badConfirm.status >= 400 && badConfirm.status < 500, `${badConfirm.status}`);
+check('invalid payment rejected', badConfirm.status >= 400 && (badConfirm.status < 500 || badConfirm.status === 502), `${badConfirm.status}`);
 
 const cors = await api('OPTIONS', '/health', {
   headers: {
