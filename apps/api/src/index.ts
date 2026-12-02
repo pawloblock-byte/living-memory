@@ -1244,39 +1244,45 @@ async function buildServer() {
     return { snapshots: await listUserSnapshots(driver, user.id, 30) };
   });
 
-  app.post('/sync/snapshots', { bodyLimit: MAX_SNAPSHOT_BYTES + 1024 * 1024 }, async (req, reply) => {
-    const user = await requireUser(req, reply);
-    if (!user) return;
-    if (!(await hasCloudAccess(user))) return reply.code(402).send({ error: 'cloud sync requires an active Pro plan' });
-    const { reason, data: uploaded } = (req.body ?? {}) as { reason?: string; data?: unknown };
-    const userEngine = await hub.forUser(user.id);
-    let data = typeof uploaded === 'string' ? uploaded : userEngine.exportUser(user.id);
-    if (Buffer.byteLength(data) > MAX_SNAPSHOT_BYTES) {
-      return reply.code(413).send({ error: `snapshot is too large (max ${Math.round(MAX_SNAPSHOT_BYTES / 1024 / 1024)} MB)` });
-    }
-    try {
-      const parsed = JSON.parse(data) as unknown;
-      if (!parsed || typeof parsed !== 'object') throw new Error('not an object');
-    } catch {
-      return reply.code(400).send({ error: 'snapshot data must be a valid JSON memory export' });
-    }
-    const plaintext = data;
-    data = encryptSecret(data);
-    const id = randomUUID();
-    const now = Date.now();
-    await createUserSnapshot(driver, {
-      id,
-      userId: user.id,
-      data,
-      size: Buffer.byteLength(data),
-      reason: reason?.slice(0, 120),
-      createdAt: now,
-    });
-    await pruneUserSnapshots(driver, user.id, 30);
-    // Make uploaded local agents available to MCP and team sharing on the server.
-    await userEngine.importUserState(plaintext, user.id);
-    await hub.registerAgents(user.id, userEngine.listAgents(user.id));
-    return { snapshot: { id, size: Buffer.byteLength(data), reason: reason ?? null, createdAt: now } };
+  app.post(
+    '/sync/snapshots',
+    {
+      bodyLimit: MAX_SNAPSHOT_BYTES + 1024 * 1024,
+      config: { rateLimit: { max: Number(process.env.SNAPSHOT_RPM || 20), timeWindow: '1 minute' } },
+    },
+    async (req, reply) => {
+      const user = await requireUser(req, reply);
+      if (!user) return;
+      if (!(await hasCloudAccess(user))) return reply.code(402).send({ error: 'cloud sync requires an active Pro plan' });
+      const { reason, data: uploaded } = (req.body ?? {}) as { reason?: string; data?: unknown };
+      const userEngine = await hub.forUser(user.id);
+      let data = typeof uploaded === 'string' ? uploaded : userEngine.exportUser(user.id);
+      if (Buffer.byteLength(data) > MAX_SNAPSHOT_BYTES) {
+        return reply.code(413).send({ error: `snapshot is too large (max ${Math.round(MAX_SNAPSHOT_BYTES / 1024 / 1024)} MB)` });
+      }
+      try {
+        const parsed = JSON.parse(data) as unknown;
+        if (!parsed || typeof parsed !== 'object') throw new Error('not an object');
+      } catch {
+        return reply.code(400).send({ error: 'snapshot data must be a valid JSON memory export' });
+      }
+      const plaintext = data;
+      data = encryptSecret(data);
+      const id = randomUUID();
+      const now = Date.now();
+      await createUserSnapshot(driver, {
+        id,
+        userId: user.id,
+        data,
+        size: Buffer.byteLength(data),
+        reason: reason?.slice(0, 120),
+        createdAt: now,
+      });
+      await pruneUserSnapshots(driver, user.id, 30);
+      // Make uploaded local agents available to MCP and team sharing on the server.
+      await userEngine.importUserState(plaintext, user.id);
+      await hub.registerAgents(user.id, userEngine.listAgents(user.id));
+      return { snapshot: { id, size: Buffer.byteLength(data), reason: reason ?? null, createdAt: now } };
   });
 
   app.get('/sync/snapshots/latest', async (req, reply) => {
@@ -1321,7 +1327,7 @@ async function buildServer() {
     return { ok: true };
   });
 
-  app.post('/sync/restore/:id', async (req, reply) => {
+  app.post('/sync/restore/:id', { config: { rateLimit: { max: Number(process.env.SNAPSHOT_RPM || 20), timeWindow: '1 minute' } } }, async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
     const { id } = req.params as { id: string };

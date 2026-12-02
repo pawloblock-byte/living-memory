@@ -225,7 +225,8 @@ export class LivingMemoryEngine {
         batch = this.entries;
         this.entries = [];
         const last = batch[batch.length - 1].seq;
-        const compactEvery = Number(process.env.ENGINE_JOURNAL_COMPACT_EVERY ?? 500);
+        const configuredCompact = Number(process.env.ENGINE_JOURNAL_COMPACT_EVERY ?? 500);
+        const compactEvery = Number.isFinite(configuredCompact) && configuredCompact > 0 ? configuredCompact : 500;
         const canPatch =
           !!this.persistence.appendPatch &&
           !this.forceSnapshot &&
